@@ -60,7 +60,8 @@ their tests run too. Then, stopping at the first step that fails:
 2. `cargo test --no-fail-fast -p <changed>...`
 
 `--all-features` turns on every feature of every crate, in the graph and in both steps. Without it, code behind a
-feature that is off is not compiled, so a change that breaks only such code passes.
+feature that is off is not compiled. A changed file that such a `mod` leaves out is named (see below), but a change
+that breaks only such code inside a file that is compiled passes.
 
 Dependents are the members that use a changed crate in cargo's resolved graph for this platform, transitively,
 through `[patch]` and path crates outside the workspace as well. A dev-dependency edge adds its crate but goes
@@ -71,7 +72,12 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 
 - a file in no crate, such as a root `README.md`, `scripts/` or `docs/`. `--ignore <path>` (repeatable; a file,
   or everything under a directory, from the git top level) is your word that it can't affect any crate. It
-  never applies to a checked crate's files, a path crate outside the workspace or a workspace-wide file.
+  never applies to a file that a step compiled, a path crate outside the workspace or a workspace-wide file.
+- a `.rs` file of a checked crate that nothing compiled: its `mod` is behind a `cfg` for another platform or a
+  feature that is off, it is in a target whose `required-features` are off, or no `mod` names it. The files rustc
+  read are in the dep-info it writes for every target clippy checks. One that clippy compiled only because a
+  dependent turns a feature on, and the tests didn't, is named too. `--ignore` applies, for a file that only a test
+  reads, such as `tests/ui/*.rs`. A deleted file has nothing left to compile, and is not one of these.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
@@ -107,8 +113,8 @@ It is a fast check before CI, not a replacement for it.
 
 `affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
 (including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
-signal or clippy not installed after a step failed, and a changed file that no step covers (see above). A step
-that fails, including a changed crate that doesn't build, is 1.
+signal or clippy not installed after a step failed, and a changed file that no step covers or nothing compiled
+(see above). A step that fails, including a changed crate that doesn't build, is 1.
 
 `cargo test` exits 0 when a name matches nothing. `one-unit` doesn't. 125 is what `git bisect run` reads as
 "skip this commit", so this finds the commit that broke a test:
@@ -128,6 +134,10 @@ git bisect run one-unit test rb::e2e serves_http
   platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
 - `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
   sees, under `#[cfg(not(clippy))]`, isn't checked.
+- Whether something compiled a changed source file is asked per file. Code in it that a `cfg` turns off isn't
+  noticed, not even all of it (`#![cfg(windows)]` or `#![cfg(feature = "x")]` at its top). Nor is a file that is
+  only read as text (`include_str!`), or a source file not named `.rs`. A file that only the tests compile is named
+  although they ran: under `#[cfg(not(clippy))]`, or under `#[cfg(not(feature = "x"))]` when a dependent turns `x` on.
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
   So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
   there while a feature is off. Nor does it look for crates that only share a dependency with the change: when the

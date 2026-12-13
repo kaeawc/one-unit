@@ -683,3 +683,156 @@ fn affected_tells_a_crate_from_another_of_its_name() {
     assert_eq!(code, Some(0), "{err}");
     assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
 }
+
+impl Ws {
+    /// `lone` has a file that is never compiled, one behind a feature that is off, and one that no `mod` names.
+    fn with_unread(name: &str) -> Self {
+        let ws = Self::new(name);
+        ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n");
+        ws.write("lone/src/lib.rs", "#[cfg(any())]\nmod off;\n#[cfg(feature = \"extra\")]\nmod extra;\n");
+        for file in ["off", "extra", "stray"] {
+            ws.write(&format!("lone/src/{file}.rs"), "");
+        }
+        ws.lock();
+        ws.commit("unread");
+        ws
+    }
+}
+
+#[test]
+fn affected_wont_pass_a_changed_file_behind_a_cfg() {
+    let ws = Ws::with_unread("unread-cfg");
+    ws.write("lone/src/off.rs", "// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(
+        last(&err).starts_with("one-unit: can't tell, lone/src/off.rs changed and nothing compiled it (try --all-features) ("),
+        "{err}"
+    );
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).starts_with("one-unit: can't tell, lone/src/off.rs changed and nothing compiled it (affected"), "{err}");
+
+    ws.write("lone/src/lib.rs", "mod off;\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_changed_file_behind_a_feature_that_is_off() {
+    let ws = Ws::with_unread("unread-feature");
+    ws.write("lone/src/extra.rs", "// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/extra.rs changed and nothing compiled it (try --all-features)"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_changed_file_only_a_dependent_turns_on() {
+    let ws = Ws::new("untested");
+    ws.write("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\npg = []\n");
+    ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    42\n}\n");
+    ws.write("base/src/pg.rs", "");
+    ws.write("base/benches/speed.rs", "fn main() {}\n");
+    ws.write("base/examples/my-ex.rs", "fn main() {}\n");
+    ws.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n\
+         base = { path = \"../base\", features = [\"pg\"] }\n",
+    );
+    ws.lock();
+    ws.commit("pg");
+
+    // Clippy compiles it for `app`; the tests of `base` run without it.
+    ws.write("base/src/pg.rs", "#[test]\nfn breaks() {\n    panic!()\n}\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).starts_with("one-unit: can't tell, base/src/pg.rs changed and the tests ran without it"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+
+    // What the tests do compile passes, and so do targets without tests.
+    ws.reset();
+    ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    43\n}\n");
+    ws.write("base/benches/speed.rs", "fn main() {}\n// x\n");
+    ws.write("base/examples/my-ex.rs", "fn main() {}\n// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // Tests that don't build are a failure of that step.
+    ws.write(
+        "base/src/lib.rs",
+        "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    43\n}\n#[cfg(not(feature = \"pg\"))]\ncompile_error!(\"pg\");\n",
+    );
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test base ("), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_changed_file_no_mod_names() {
+    let ws = Ws::with_unread("unread-stray");
+    ws.write("lone/src/stray.rs", "// x\n");
+    ws.write("lone/src/new.rs", "");
+    ws.write("docs/guide.md", "new\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    let says =
+        "can't tell, docs/guide.md changed and no step covers it; lone/src/new.rs, lone/src/stray.rs changed and nothing compiled it";
+    assert!(last(&err).contains(says), "{err}");
+
+    // `--ignore` applies, and only to the files it names.
+    let ignored = ["main", "--ignore", "docs", "--ignore", "lone/src/stray.rs"];
+    let (code, err) = ws.affected(&ignored);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).starts_with("one-unit: can't tell, lone/src/new.rs changed and nothing compiled it"), "{err}");
+    let (code, err) = ws.affected(&[&ignored[..], &["--ignore", "lone/src/new.rs"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+
+    // A step that fails is still a failure, and a file that is gone has nothing left to compile.
+    ws.write("lone/src/lib.rs", "#[test]\nfn breaks() {\n    panic!()\n}\n");
+    assert_eq!(ws.affected(&["main"]).0, Some(1));
+    ws.reset();
+    fs::remove_file(ws.dir.join("lone/src/stray.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_finds_every_source_file_a_target_compiled() {
+    // The workspace is `rust/`, and cargo runs rustc elsewhere for `peer`, a member outside it.
+    let ws = Ws::below("read", "rust");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"../peer\"]\nresolver = \"3\"\n");
+    ws.write("/peer/Cargo.toml", "[package]\nname = \"peer\"\nversion = \"0.0.0\"\nedition = \"2024\"\nworkspace = \"../rust\"\n");
+    let files = [
+        ("/peer/src/lib.rs", "mod deep;\n"),
+        ("/peer/src/deep.rs", ""),
+        ("lone/build.rs", "mod build_help;\n\nfn main() {}\n"),
+        ("lone/build_help.rs", ""),
+        ("lone/src/lib.rs", "#[path = \"../shared/with space.rs\"]\nmod shared;\nmod link;\n"),
+        ("lone/shared/with space.rs", ""),
+        ("lone/shared/linked.rs", ""),
+        ("lone/src/main.rs", "fn main() {}\n"),
+        ("lone/tests/it.rs", "mod common;\n"),
+        ("lone/tests/common/mod.rs", ""),
+        ("lone/examples/ex.rs", "fn main() {}\n"),
+        ("lone/benches/speed.rs", "fn main() {}\n"),
+    ];
+    for (file, text) in files {
+        ws.write(file, text);
+    }
+    std::os::unix::fs::symlink("../shared/linked.rs", ws.dir.join("rust/lone/src/link.rs")).unwrap();
+    ws.lock();
+    ws.commit("every kind of target");
+    for (file, text) in files {
+        ws.write(file, &format!("{text}// x\n"));
+    }
+    // The second time there is nothing to build.
+    for _ in 0..2 {
+        let (code, err) = ws.affected_in("rust", &["main"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone, peer ("), "{err}");
+    }
+}
