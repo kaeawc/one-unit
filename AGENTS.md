@@ -6,6 +6,7 @@ Runs one test, or lints one crate, and says whether it passed.
 
 - `src/unit.rs`: what to run (`Unit`), and the verdict from the test harness's output (`Tally`). No I/O.
 - `src/affected.rs`: which crates a change touches, and their dependents. No I/O.
+- `src/repo.rs`: the git and cargo facts `affected` starts from: changed files, and the resolved graph.
 - `src/main.rs`: commands; runs cargo and git and passes cargo's output through.
 - `tests/fixture/`: a crate with a test of each kind (passes, fails, ignored, aborts). It is its own workspace.
 
