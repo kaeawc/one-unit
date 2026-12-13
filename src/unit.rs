@@ -242,8 +242,9 @@ impl Tally {
             (Some(0), _) => Verdict::NoTest,
             (Some(_), Some((0, 0))) if asked == 1 => Verdict::Unknown("the test is ignored"),
             (Some(_), Some((_, 0))) if cargo_ok => Verdict::Passed,
-            // A test ran another harness and left the process, or it printed a line that looks like a harness's first.
-            (Some(_), None) if cargo_ok && self.summary => Verdict::Unknown("the last summary isn't the test harness's own"),
+            // A test ran another harness and left the process, or it printed a line that looks like a harness's. Cargo doesn't
+            // succeed when its own harness counts a failure.
+            (Some(_), _) if cargo_ok && self.summary => Verdict::Unknown("the last summary isn't the test harness's own"),
             // A failure, or the process died before it could report one.
             (Some(_), _) => Verdict::Failed,
         }
@@ -340,6 +341,7 @@ mod tests {
         // It only printed such a line.
         assert_eq!(verdict("1 0 1/0", 1), Verdict::Passed);
         assert_eq!(verdict("1 1/0 7/0", 1), Verdict::Passed);
+        assert_eq!(verdict("1 0/1 1/0", 1).code(), 125, "a failure that cargo knows nothing of");
         // Cargo ran several binaries: one without the test isn't covered by the others.
         assert_eq!(verdict("1 1/0 1 1/0", 1), Verdict::Passed);
         for runs in ["1 1/0 0 0/0", "1 1/0 0 0/0 1 1/0", "0 0/0 1 1/0"] {

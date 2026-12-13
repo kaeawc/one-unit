@@ -212,8 +212,9 @@ git bisect run one-unit test rb::e2e serves_http
 - A list has no time limit for a test, and doesn't read nextest's configuration.
 - Nextest reports a process that a test left running. `one-unit` doesn't. With several tests it doesn't wait for it
   either. One test alone does, if the process holds stdout, and so does `--range`.
-- A test can print what looks like the harness's output. With `--nocapture`, one that prints `running 1 test` and no
-  summary can be 125 although it passed.
+- A test can print what looks like the harness's output, and then it can be 125 although it passed. It takes a lone
+  `running 1 test` or summary line with `--nocapture`, or another test binary that the test starts, that writes to the
+  same stdout and that dies before its summary.
 - After a failure, the tests without a result run again one after another. If a process with many tests died early,
   that is many runs.
 - `--range` runs every commit in turn, up to the first that fails, on this platform and with the same cargo
