@@ -45,6 +45,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.*
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -66,20 +70,33 @@ jobs:
     if: inputs.job != 'rust'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      # Nothing here compiles, so the runner's own Rust does: installing the pinned one takes 7 s.
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
+          fetch-depth: 2 # lock-rules compares with the parent: main, for a pull request
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - run: pip install --user --no-deps actionlint-py==1.7.12.25
+          tool: cargo-deny@0.22.2,cargo-shear@1.14.1,typos@1.53.0,zizmor@1.33.1
+      - run: |
+          scripts/install-tool.sh actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          scripts/install-tool.sh lock-rules b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422 \
+            https://github.com/kaeawc/lock-rules/releases/download/v0.2.0/lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          scripts/install-tool.sh repo-rules cf469fffc72684b8aa6a3ca72d3f70dc8d41b7185728eca209ae59da483d9716 \
+            https://github.com/kaeawc/repo-rules/releases/download/v0.1.0/repo-rules-x86_64-unknown-linux-musl-v0.1.0.tar.gz
       - run: cargo deny --locked check
       - run: cargo shear
+      # cargo-deny judges duplicates and sources; this adds a checksum that changed under one version.
+      - run: lock-rules --base HEAD^1 --warn duplicate --warn source
+      - run: repo-rules check
       - run: actionlint
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
-      - run: shellcheck scripts/*.sh
+      - run: shellcheck --version && shellcheck scripts/*.sh # the runner's own
       - run: typos
 
   # The one check to require. On main it also lists the merges this run covers.

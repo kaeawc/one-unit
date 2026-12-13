@@ -33,8 +33,8 @@ way to have no answer.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to
-require.
+CI also runs `cargo deny`, `cargo shear`, lock-rules, repo-rules (`repo-rules.toml`), actionlint, zizmor,
+shellcheck and typos. `ci` is the one check to require.
 
 ## Main is red
 
