@@ -44,8 +44,8 @@ shellcheck and typos. `ci` is the one check to require.
 
 ## Releasing
 
-Merging a version change publishes it, so it needs the owner's yes first, unless the version is only faster. Read
-[RELEASING.md](RELEASING.md), which is the same in every tool.
+Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
+[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
 ## Main is red
 

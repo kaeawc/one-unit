@@ -20,7 +20,7 @@ In GitHub Actions, with the version pinned:
 ```yaml
 - uses: taiki-e/install-action@v2
   with:
-    tool: one-unit@0.1.1
+    tool: one-unit@0.2.0
 ```
 
 Each [release](https://github.com/kaeawc/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
