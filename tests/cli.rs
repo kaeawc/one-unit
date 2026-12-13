@@ -467,6 +467,147 @@ fn affected_wont_pass_a_changed_file_no_step_covers() {
     assert!(last(&err).contains("rust/Cargo.toml"), "{err}");
 }
 
+/// The table with this list, for the root manifest (`workspace`) or a crate's (`package`).
+fn lists(of: &str, list: &str) -> String {
+    format!("\n[{of}.metadata.one-unit]\n{list}\n")
+}
+
+impl Ws {
+    /// The workspace is `rust/`. `base` reads `contract/now`, which is a link to `v1`, and the root manifest ignores all of
+    /// `contract`, `docs` and `rust/notes`, and `CLAUDE.md`, a link to `AGENTS.md`. `lone` uses a crate from elsewhere, whose list
+    /// is wrong here.
+    #[cfg(unix)]
+    fn with_lists(name: &str) -> Self {
+        let ws = Self::below(name, "rust");
+        ws.add("Cargo.toml", &lists("workspace", "ignore = [\"../contract\", \"../docs\", \"notes\", \"../CLAUDE.md\"]"));
+        ws.add("base/Cargo.toml", &lists("package", "reads = [\"../../contract/now\"]"));
+        ws.dep("1.0.0");
+        ws.write("/../dep/Cargo.toml", &package("dep", &lists("package", "reads = [\"gone\"]")));
+        ws.add("lone/Cargo.toml", "dep = { path = \"../../../dep\" }\n");
+        ws.lock();
+        for file in ["/contract/v1/a.json", "/contract/v2/a.json", "/docs/a.md", "notes/a.md", "/AGENTS.md"] {
+            ws.write(file, "1\n");
+        }
+        std::os::unix::fs::symlink("v1", ws.dir.join("contract/now")).unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.dir.join("CLAUDE.md")).unwrap();
+        ws.commit("lists");
+        ws
+    }
+
+    /// Adds `text` at the end of a file in the workspace.
+    fn add(&self, path: &str, text: &str) {
+        let old = fs::read_to_string(self.dir.join(self.sub).join(path)).unwrap();
+        self.write(path, &format!("{old}{text}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_goes_by_the_lists_in_the_manifests() {
+    let ws = Ws::with_lists("lists");
+
+    // Each is relative to its manifest, `reads` goes before `ignore`, and `--ignore` adds to the list.
+    for file in ["/contract/v1/new.json", "/contract/v2/a.json", "/docs/a.md", "notes/a.md", "/scripts/run.sh"] {
+        ws.write(file, "2\n");
+    }
+    let (code, err) = ws.affected_in("rust", &["main", "--ignore", "scripts"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+
+    // Where the link leads is read too. What the change itself removes can still be in `ignore`.
+    ws.reset();
+    fs::remove_file(ws.dir.join("contract/now")).unwrap();
+    std::os::unix::fs::symlink("v2", ws.dir.join("contract/now")).unwrap();
+    fs::remove_dir_all(ws.dir.join("docs")).unwrap();
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+
+    // Nothing ran. `ignore` names a link, and not what it leads to.
+    ws.reset();
+    ws.write("/docs/a.md", "2\n");
+    ws.write("/AGENTS.md", "2\n");
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert_eq!(last(&err), "one-unit: can't tell, no changed file belongs to a crate (ignored: docs/a.md)");
+    assert!(err.contains("not in any crate: AGENTS.md"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_wont_let_a_list_excuse_the_change_that_edits_it() {
+    let ws = Ws::with_lists("edited-lists");
+
+    // `lone` runs, and reads the file. Whether another crate does, the list that is new can't say.
+    ws.write("/data/a.json", "1\n");
+    ws.add("lone/Cargo.toml", &lists("package", "reads = [\"../../data\"]"));
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    let says = "one-unit: can't tell, data/a.json changed and no step covers it (affected main: clippy and test lone)";
+    assert_eq!(last(&err), says);
+    assert!(err.contains("this change edits the list in rust/lone/Cargo.toml"), "{err}");
+
+    // Every crate is checked, so the root manifest is. The file that its list newly names isn't.
+    ws.reset();
+    ws.write("/data/a.json", "1\n");
+    let root = fs::read_to_string(ws.dir.join("rust/Cargo.toml")).unwrap();
+    ws.write("Cargo.toml", &root.replace("\"notes\"", "\"notes\", \"../data\""));
+    for file in ["base/a.md", "app/a.md", "lone/a.md"] {
+        ws.write(file, "");
+    }
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).starts_with("one-unit: can't tell, data/a.json changed and no step covers it (affected main:"), "{err}");
+
+    // An edit to another part of the manifest is no edit of the list.
+    ws.write("Cargo.toml", &format!("{root}\n[profile.release]\ndebug = 1\n"));
+    fs::remove_dir_all(ws.dir.join("data")).unwrap();
+    ws.write("/docs/a.md", "2\n");
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_cant_tell_with_a_list_that_is_wrong() {
+    let ws = Ws::with_lists("wrong-lists");
+    let root = fs::read_to_string(ws.dir.join("rust/Cargo.toml")).unwrap();
+    for (of, list, says) in [
+        ("workspace", "ignores = []", "`ignores` below `one-unit` in rust/Cargo.toml means nothing"),
+        ("package", "ignore = [\"src\"]", "`ignore` below `one-unit` in rust/lone/Cargo.toml means nothing"),
+        ("workspace", "ignore = \"../docs\"", "`ignore` below `one-unit` in rust/Cargo.toml isn't a list of paths"),
+        ("package", "reads = [\"../../docs\", \"\"]", "`reads` below `one-unit` in rust/lone/Cargo.toml isn't a list of paths"),
+        ("workspace", "ignore = [\"docs\"]", "`ignore` in rust/Cargo.toml names docs, which doesn't exist"),
+        // Where upper and lower case are the same, it would lead there, and no changed file would be below it.
+        ("package", "reads = [\"../../Docs\"]", "`reads` in rust/lone/Cargo.toml names ../../Docs, which doesn't exist"),
+        ("workspace", "ignore = [\"../..\"]", "`ignore` in rust/Cargo.toml names ../.., which is outside the repository"),
+        ("package", "reads = [\"/\"]", "`reads` in rust/lone/Cargo.toml names /, which is outside the repository"),
+    ] {
+        ws.reset();
+        if of == "workspace" {
+            ws.write("Cargo.toml", &root.replace(&root[root.find("ignore").unwrap()..], list));
+        } else {
+            ws.add("lone/Cargo.toml", &lists(of, list));
+        }
+        let (code, err) = ws.affected_in("rust", &["main"]);
+        assert_eq!(code, Some(125), "{list}: {err}");
+        assert!(last(&err).contains(says), "{list}: {err}");
+    }
+    ws.reset();
+    ws.write("Cargo.toml", &root.replace(&root[root.find("[workspace.metadata").unwrap()..], "[workspace.metadata]\none-unit = []\n"));
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("`one-unit` in rust/Cargo.toml isn't a table"), "{err}");
+
+    // In a crate that the change doesn't touch, and whose file it removes: the list would be wrong for every change after it.
+    ws.reset();
+    fs::remove_dir_all(ws.dir.join("contract")).unwrap();
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("`reads` in rust/base/Cargo.toml names ../../contract/now, which doesn't exist"), "{err}");
+}
+
 #[test]
 fn affected_reads_configuration_wherever_cargo_does() {
     let ws = Ws::below("config", "rust");

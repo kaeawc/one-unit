@@ -14,6 +14,10 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 # `cargo metadata` prints JSON; `Value` is enough, so no serde derive.
 serde_json = { version = "1", default-features = false, features = ["std"] }
 
+# `one-unit affected` on this repository: the fixture is a workspace of its own, and tests/cli.rs runs all of it.
+[workspace.metadata.one-unit]
+ignore = ["tests/fixture"]
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"

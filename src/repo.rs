@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
 
-use crate::affected::{Dep, Krate, Narrowed, Node};
+use crate::affected::{Dep, Krate, Lists, Narrowed, Node, Read};
 use crate::depinfo::{self, Artifact};
 use crate::deps::Features;
 use crate::range::{Commit, Range};
@@ -208,10 +208,15 @@ pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<
     Ok(files)
 }
 
+/// The text of a file at the merge base.
+fn before(top: &Path, merge_base: &str, path: &Path) -> Option<String> {
+    git(top, &["show", &format!("{merge_base}:{}", path.strip_prefix(top).ok()?.display())]).ok()
+}
+
 /// What the changes to `Cargo.lock` and the root `Cargo.toml` come down to. One that can't be read, or has no old
 /// text, stays what it is without this: a file that can break any crate.
 pub(crate) fn narrow(top: &Path, merge_base: &str, root: &Path, nodes: &[Node], changed: &[PathBuf]) -> Narrowed {
-    let old = |path: &Path| git(top, &["show", &format!("{merge_base}:{}", path.strip_prefix(top).ok()?.display())]).ok();
+    let old = |path: &Path| before(top, merge_base, path);
     let texts = |path: &Path| {
         changed.iter().find(|c| *c == path)?;
         Some((old(path)?, fs::read_to_string(path).ok()?))
@@ -226,6 +231,100 @@ pub(crate) fn narrow(top: &Path, merge_base: &str, root: &Path, nodes: &[Node], 
     narrowed.lock(nodes, lock, packages.as_deref());
     narrowed.manifest(nodes, manifest, keys.as_ref());
     narrowed
+}
+
+/// The lists of the workspace, with the paths that `--ignore` gave. One that leads nowhere is an error: it would be taken for
+/// a file that nobody reads, or that somebody ignores.
+pub(crate) fn lists(top: &Path, merge_base: &str, workspace: &Workspace, changed: &[PathBuf], ignore: &[String]) -> anyhow::Result<Lists> {
+    let mut lists = Lists { ignore: ignore.iter().map(|p| top.join(p)).collect(), ..Lists::default() };
+    let edited = |manifest: &PathBuf, of: &str| {
+        let same = |old: String| fs::read_to_string(manifest).is_ok_and(|new| deps::same_lists(&old, &new, of));
+        changed.binary_search(manifest).is_ok() && !before(top, merge_base, manifest).is_some_and(same)
+    };
+    // As git and Linux see it: elsewhere `Docs` can lead to `docs`.
+    let exists = |at: &Path| at.is_symlink() || at.canonicalize().is_ok_and(|real| real == at);
+    let names = |key: &str, manifest: &Path, path: &str| {
+        format!("can't tell, `{key}` in {} names {path}, which", manifest.strip_prefix(top).unwrap_or(manifest).display())
+    };
+
+    let manifest = workspace.root.join("Cargo.toml");
+    let void = !workspace.ignore.is_empty() && edited(&manifest, "workspace");
+    for path in &workspace.ignore {
+        let says = || names("ignore", &manifest, path);
+        // Not what a link leads to: only the link was named.
+        let path = Path::new(path);
+        let at = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => follow(&workspace.root, parent).1.join(name),
+            _ => follow(&workspace.root, path).1,
+        };
+        anyhow::ensure!(at.starts_with(top), "{} is outside the repository", says());
+        let removed = || changed.iter().any(|c| c.starts_with(&at));
+        anyhow::ensure!(exists(&at) || removed(), "{} doesn't exist", says());
+        if !void {
+            lists.ignore.push(at);
+        }
+    }
+    if void {
+        lists.edited.insert(manifest);
+    }
+
+    for (by, paths) in &workspace.reads {
+        let Some(dir) = &workspace.nodes[*by].dir else { continue };
+        let manifest = dir.join("Cargo.toml");
+        let edited = edited(&manifest, "package");
+        for path in paths {
+            let says = || names("reads", &manifest, path);
+            let (links, at) = follow(dir, Path::new(path));
+            anyhow::ensure!(at.starts_with(top), "{} is outside the repository", says());
+            // Also when this change removed it: every change after it would stop here.
+            anyhow::ensure!(exists(&at), "{} doesn't exist", says());
+            // Where a link leads is a part of what is read.
+            lists.reads.extend(links.into_iter().chain([at]).map(|path| Read { path, by: *by, edited }));
+        }
+        if edited {
+            lists.edited.insert(manifest);
+        }
+    }
+    Ok(lists)
+}
+
+/// Each link on the way from `dir`, which is canonical, to `path`, and where that ends.
+fn follow(dir: &Path, path: &Path) -> (Vec<PathBuf>, PathBuf) {
+    let (mut links, mut at, mut rest) = (Vec::new(), dir.to_owned(), path.to_owned());
+    loop {
+        let mut parts = rest.components();
+        match parts.next() {
+            None => return (links, at),
+            Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => drop(at.pop()),
+            Some(part) => at.push(part),
+        }
+        rest = PathBuf::from(parts.as_path());
+        // As many as Linux follows: one can lead to itself.
+        if links.len() < 40
+            && let Ok(to) = fs::read_link(&at)
+        {
+            links.push(at.clone());
+            at.pop();
+            rest = to.join(rest);
+        }
+    }
+}
+
+/// The paths in the list `key` of `one-unit` in a manifest's metadata, where no other key can be.
+fn list(metadata: &serde_json::Value, key: &str, manifest: &Path) -> anyhow::Result<Vec<String>> {
+    let (ours, manifest) = (&metadata["one-unit"], manifest.display());
+    if ours.is_null() {
+        return Ok(Vec::new());
+    }
+    let ours = ours.as_object().with_context(|| format!("can't tell, `one-unit` in {manifest} isn't a table"))?;
+    if let Some(other) = ours.keys().find(|k| *k != key) {
+        anyhow::bail!("can't tell, `{other}` below `one-unit` in {manifest} means nothing: the only key there is `{key}`");
+    }
+    let Some(paths) = ours.get(key) else { return Ok(Vec::new()) };
+    let path = |p: &serde_json::Value| p.as_str().filter(|p| !p.is_empty()).map(str::to_owned);
+    let paths = paths.as_array().and_then(|paths| paths.iter().map(path).collect());
+    paths.with_context(|| format!("can't tell, `{key}` below `one-unit` in {manifest} isn't a list of paths"))
 }
 
 /// The directories from `top` down to a changed path that hold a `Cargo.toml`, or did until this change.
@@ -408,6 +507,10 @@ pub(crate) struct Workspace {
     pub(crate) root: PathBuf,
     /// Every package, with what it uses.
     pub(crate) nodes: Vec<Node>,
+    /// The list in the root manifest, from its directory.
+    ignore: Vec<String>,
+    /// The list of each package that has one, by index and from its directory.
+    reads: Vec<(usize, Vec<String>)>,
     host: String,
     pub(crate) all_features: bool,
 }
@@ -467,7 +570,8 @@ impl Workspace {
     }
 }
 
-pub(crate) fn workspace(all_features: bool) -> anyhow::Result<Workspace> {
+/// `top` is the git top level: the lists in a manifest outside it are for another repository.
+pub(crate) fn workspace(top: &Path, all_features: bool) -> anyhow::Result<Workspace> {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").stdin(Stdio::null()).output();
     let rustc = rustc.context("start rustc")?;
     let version = String::from_utf8_lossy(&rustc.stdout);
@@ -488,6 +592,12 @@ pub(crate) fn workspace(all_features: bool) -> anyhow::Result<Workspace> {
 
     let root = PathBuf::from(text(&meta, "workspace_root")?);
     let root = root.canonicalize().with_context(|| format!("can't tell, no such directory: {}", root.display()))?;
+    let ours = |dir: &Path, metadata, key| match dir.strip_prefix(top) {
+        Ok(dir) => list(metadata, key, &dir.join("Cargo.toml")),
+        Err(_) => Ok(Vec::new()),
+    };
+    let ignore = ours(&root, &meta["metadata"], "ignore")?;
+    let mut reads = Vec::new();
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();
     let mut index = HashMap::new();
@@ -504,7 +614,11 @@ pub(crate) fn workspace(all_features: bool) -> anyhow::Result<Workspace> {
         index.insert(id.clone(), nodes.len());
         let member = members.contains(&id.as_str());
         let mut lists = Vec::new();
-        if dir.is_some() {
+        if let Some(dir) = &dir {
+            let paths = ours(dir, &package["metadata"], "reads")?;
+            if !paths.is_empty() {
+                reads.push((nodes.len(), paths));
+            }
             for dep in package["dependencies"].as_array().with_context(lacks)? {
                 let name = text(dep, "name")?;
                 lists.push((dep["rename"].as_str().unwrap_or(&name).to_owned(), name));
@@ -529,5 +643,5 @@ pub(crate) fn workspace(all_features: bool) -> anyhow::Result<Workspace> {
             nodes[from].deps.push(Dep { to, dev });
         }
     }
-    Ok(Workspace { root, nodes, host: host.to_owned(), all_features })
+    Ok(Workspace { root, nodes, ignore, reads, host: host.to_owned(), all_features })
 }

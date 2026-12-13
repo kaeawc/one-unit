@@ -144,6 +144,7 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 - a file in no crate, such as a root `README.md`, `scripts/` or `docs/`. `--ignore <path>` (repeatable; a file,
   or everything under a directory, from the git top level) is your word that it can't affect any crate. It
   never applies to a file that a step compiled, a path crate outside the workspace or a workspace-wide file.
+  [Lists in Cargo.toml](#lists-in-cargotoml) keep these paths, and say which crate reads such a file.
 - a `.rs` file of a checked crate that nothing compiled: its `mod` is behind a `cfg` for another platform or a
   feature that is off, it is in a target whose `required-features` are off, or no `mod` names it. The files rustc
   read are in the dep-info it writes for every target clippy checks. One that clippy compiled only because a
@@ -193,6 +194,36 @@ vendored crate, as your checkout no longer has the old version.
 
 It is a fast check before CI, not a replacement for it.
 
+### Lists in Cargo.toml
+
+```toml
+# The root Cargo.toml: what can't affect any crate, as with --ignore. From the workspace root.
+[workspace.metadata.one-unit]
+ignore = ["docs", "CHANGELOG.md", ".github"]
+
+# A crate's Cargo.toml: what its tests or its build read outside its directory. From that directory.
+[package.metadata.one-unit]
+reads = ["../../contract/cases"]
+```
+
+Each entry is a file, or everything under a directory; there are no globs. A change to a file in `reads` counts as a change to
+the crate: clippy and its tests run, and its dependents are linted. `--ignore` adds to `ignore`, and `reads` goes before both. So
+before you ignore a directory, look for the tests that read it, and name it in `reads` there.
+
+What a list can't do:
+
+- Excuse a file in the change that edits the list. An edited `ignore` does nothing yet, and an edited `reads` only adds its
+  crate, so the file is still named, with 125. An edit to another part of the manifest is fine, if the list is in a table with
+  the header above. In another form, any edit of the manifest counts.
+- Find all who read a file. If two crates do, name it in both.
+- Excuse a workspace-wide file, or with `reads` one that is in another crate: the crate that reads it is checked as well, and
+  all that is said above about the file stays. One in a crate that cargo didn't load, such as a fixture, has to be in `ignore`
+  too.
+- Name a path that doesn't exist, in upper and lower case as git has it, or one outside the repository. That is 125, also when
+  the change doesn't touch the crate, as is any other key below `one-unit`. Only `ignore` can name what the change itself removed.
+- See through every link. `reads` follows those in the path it names, and not those in the directory it leads to. `ignore`
+  means the link itself.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -210,8 +241,9 @@ bad usage.
 
 `affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
 (including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
-signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, and
-features at the merge base that can't be read (see above). A step that fails, including a changed crate that doesn't build, is 1.
+signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, a wrong
+list in a `Cargo.toml`, and features at the merge base that can't be read (see above). A step that fails, including a
+changed crate that doesn't build, is 1.
 
 `cargo test` exits 0 when a name matches nothing. `one-unit` doesn't. 125 is what `git bisect run` reads as
 "skip this commit", so on a long range this halves its way to the commit that broke a test, in your checkout:
@@ -257,7 +289,8 @@ git bisect run one-unit test rb::e2e serves_http
   them, because a dev-dependency asked for the feature, isn't noticed. Nor is a member that a changed feature breaks only
   together with a feature that a crate outside those steps asks for.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
-  `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
+  `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate, unless the
+  crate's `reads` names it.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
   can hide a crate or a file that nothing checked, or a feature that changed.
 - `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
