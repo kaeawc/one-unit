@@ -166,7 +166,8 @@ fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
             Ok(message) if message["reason"].is_string() => artifacts.extend(depinfo::artifact(&message)),
             _ => {
                 line.push(b'\n');
-                std::io::stdout().write_all(&line)?;
+                // Nobody reading it doesn't change the answer, and cargo still has to finish.
+                drop(std::io::stdout().write_all(&line));
             }
         }
     }
@@ -206,7 +207,8 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             format!(" (workspace-wide: {})", shown(&plan.workspace_wide.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
         }
     );
-    let mut unread = BTreeSet::new();
+    let mut linted = Vec::new();
+    let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
     for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
         let mut cmd = cargo();
         cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
@@ -216,10 +218,23 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
             cmd.args(["--message-format", "json-render-diagnostics", "--", "-D", "warnings"]);
             let (status, artifacts) = compile(cmd)?;
+            linted = artifacts;
             if status.success() {
-                unread = repo::unread(&root, &plan.sources, &artifacts);
+                unread = repo::unread(&root, &plan.sources, &linted.iter().collect::<Vec<_>>());
             }
             status
+        } else if !all_features && !dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
+            // Clippy ran with the dependents, and so with the features they ask for. The tests run without.
+            let mut no_run = cargo();
+            no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
+            let (status, built) = compile(no_run)?;
+            if status.success() {
+                let same = |a: &&Artifact| built.iter().all(|b| a.bench || a.package != b.package || a.features == b.features);
+                untested = repo::unread(&root, &plan.sources, &linted.iter().filter(same).chain(&built).collect::<Vec<_>>());
+                cmd.status().context("start cargo")?
+            } else {
+                status
+            }
         } else {
             cmd.status().context("start cargo")?
         };
@@ -245,6 +260,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     }
     let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
+    let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let mut reasons = Vec::new();
     if !unchecked.is_empty() {
@@ -253,6 +269,10 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     if !unread.is_empty() {
         let hint = if all_features { "" } else { " (try --all-features)" };
         reasons.push(format!("{} changed and nothing compiled it{hint}", shown(&unread)));
+    }
+    if !untested.is_empty() {
+        let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
+        reasons.push(format!("{} {why}", shown(&untested)));
     }
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran))

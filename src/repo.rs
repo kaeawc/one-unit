@@ -73,20 +73,12 @@ pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Those of `sources` that rustc didn't read for any of `artifacts`. One that is gone has nothing left to compile.
 /// An artifact whose dep-info can't be found or read counts as having read nothing.
-pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[Artifact]) -> BTreeSet<PathBuf> {
+pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) -> BTreeSet<PathBuf> {
     let mut unread: BTreeSet<PathBuf> = sources.iter().filter(|s| !matches!(s.try_exists(), Ok(false))).cloned().collect();
     if unread.is_empty() {
         return unread;
     }
-    let dep_infos = artifacts.iter().flat_map(|artifact| {
-        let mut own: Vec<_> = artifact.files.iter().filter_map(|f| depinfo::path(f)).filter(|d| d.is_file()).collect();
-        if own.is_empty() && artifact.build_script {
-            // Older cargos name a renamed copy, `build-script-build`, in a directory of its own.
-            let beside = artifact.files.iter().filter_map(|f| fs::read_dir(f.parent()?).ok()).flatten().flatten();
-            own.extend(beside.map(|entry| entry.path()).filter(|p| p.extension().is_some_and(|e| e == "d")));
-        }
-        own
-    });
+    let dep_infos = artifacts.iter().flat_map(|a| &a.files).flat_map(|f| depinfo::paths(f));
     let read: BTreeSet<_> = dep_infos.flat_map(|d| depinfo::sources(&fs::read_to_string(d).unwrap_or_default(), root)).collect();
     unread.retain(|s| !read.contains(s));
     if !unread.is_empty() {

@@ -730,6 +730,46 @@ fn affected_wont_pass_a_changed_file_behind_a_feature_that_is_off() {
 }
 
 #[test]
+fn affected_wont_pass_a_changed_file_only_a_dependent_turns_on() {
+    let ws = Ws::new("untested");
+    ws.write("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\npg = []\n");
+    ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    42\n}\n");
+    ws.write("base/src/pg.rs", "");
+    ws.write("base/benches/speed.rs", "fn main() {}\n");
+    ws.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n\
+         base = { path = \"../base\", features = [\"pg\"] }\n",
+    );
+    ws.lock();
+    ws.commit("pg");
+
+    // Clippy compiles it for `app`; the tests of `base` run without it.
+    ws.write("base/src/pg.rs", "#[test]\nfn breaks() {\n    panic!()\n}\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).starts_with("one-unit: can't tell, base/src/pg.rs changed and the tests ran without it"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+
+    // What the tests do compile passes, and so does a bench, which they never build.
+    ws.reset();
+    ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    43\n}\n");
+    ws.write("base/benches/speed.rs", "fn main() {}\n// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // Tests that don't build are a failure of that step.
+    ws.write(
+        "base/src/lib.rs",
+        "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    43\n}\n#[cfg(not(feature = \"pg\"))]\ncompile_error!(\"pg\");\n",
+    );
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test base ("), "{err}");
+}
+
+#[test]
 fn affected_wont_pass_a_changed_file_no_mod_names() {
     let ws = Ws::with_unread("unread-stray");
     ws.write("lone/src/stray.rs", "// x\n");

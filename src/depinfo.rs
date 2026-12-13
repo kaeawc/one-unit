@@ -1,5 +1,6 @@
 //! What cargo says it compiled, and what rustc says it read for that. No I/O.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -7,25 +8,36 @@ use serde_json::Value;
 /// What cargo made of one target of a package by path, now or in an earlier run.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Artifact {
+    /// The package's id, and its features that were on.
+    pub(crate) package: String,
+    pub(crate) features: Vec<String>,
     pub(crate) files: Vec<PathBuf>,
-    pub(crate) build_script: bool,
+    /// `cargo test` doesn't build these.
+    pub(crate) bench: bool,
 }
 
 /// Reads one of cargo's JSON messages. A package from a registry has no files of ours.
 pub(crate) fn artifact(message: &Value) -> Option<Artifact> {
-    let ours = message["reason"] == "compiler-artifact" && message["package_id"].as_str()?.contains("path+file:");
-    let kinds = message["target"]["kind"].as_array()?;
-    ours.then_some(Artifact {
-        files: message["filenames"].as_array()?.iter().filter_map(Value::as_str).map(PathBuf::from).collect(),
-        build_script: kinds.iter().any(|k| k == "custom-build"),
+    let package = message["package_id"].as_str().filter(|id| message["reason"] == "compiler-artifact" && id.contains("path+file:"))?;
+    let texts = |key: &str| Some(message[key].as_array()?.iter().filter_map(Value::as_str));
+    Some(Artifact {
+        package: package.to_owned(),
+        features: texts("features")?.map(str::to_owned).collect(),
+        files: texts("filenames")?.map(PathBuf::from).collect(),
+        bench: message["target"]["kind"][0] == "bench",
     })
 }
 
-/// The dep-info file rustc writes next to a file it makes: `NAME.d` for `libNAME.rmeta`, or for a binary `NAME`.
-pub(crate) fn path(file: &Path) -> Option<PathBuf> {
-    let stem = file.file_stem()?.to_str()?;
-    let name = if file.extension().is_some() { stem.strip_prefix("lib").unwrap_or(stem) } else { stem };
-    Some(file.with_file_name(format!("{name}.d")))
+/// Where rustc may have written the dep-info for a file it made: `NAME.d` beside `libNAME.rmeta`, or a binary `NAME`.
+/// Cargo before 1.100 names a copy of a build script, `build-script-build`, in `PACKAGE-HASH/`, where rustc wrote
+/// `build_script_build-HASH.d`.
+pub(crate) fn paths(file: &Path) -> Vec<PathBuf> {
+    let text = |part: Option<&OsStr>| part.and_then(OsStr::to_str).unwrap_or_default().to_owned();
+    let stem = text(file.file_stem());
+    let name = if file.extension().is_some() { stem.strip_prefix("lib").unwrap_or(&stem) } else { &stem };
+    let dir = text(file.parent().and_then(Path::file_name));
+    let hash = dir.rsplit('-').next().unwrap_or_default();
+    [format!("{name}.d"), format!("{}-{hash}.d", name.replace('-', "_"))].map(|d| file.with_file_name(d)).into()
 }
 
 /// Every file a dep-info file lists, each on a line `path:` with only its spaces escaped. `root` is the workspace's,
@@ -57,23 +69,25 @@ mod tests {
             ("/t/deps/libz-1f", "/t/deps/libz-1f.d"),
             ("/t/out/build_script_build", "/t/out/build_script_build.d"),
         ] {
-            assert_eq!(path(Path::new(file)), Some(dep_info.into()), "{file}");
+            assert_eq!(paths(Path::new(file))[0], Path::new(dep_info), "{file}");
         }
+        let old = "/t/build/rb-web-a41f";
+        assert_eq!(paths(&Path::new(old).join("build-script-build"))[1], Path::new(old).join("build_script_build-a41f.d"));
     }
 
     #[test]
     fn only_artifacts_of_packages_by_path_count() {
-        let read = |reason: &str, id: &str, kind: &str| {
-            let files = r#""filenames":["/t/libapp-1f.rmeta"]"#;
-            let json = format!(r#"{{"reason":"{reason}","package_id":"{id}","target":{{"kind":["{kind}"]}},{files}}}"#);
-            artifact(&serde_json::from_str(&json).unwrap())
+        let read = |reason: &str, id: &str| {
+            let rest = r#""target":{"kind":["bench"]},"features":["pg"],"filenames":["/t/libapp-1f.rmeta"]"#;
+            artifact(&serde_json::from_str(&format!(r#"{{"reason":"{reason}","package_id":"{id}",{rest}}}"#)).unwrap())
         };
-        let of = |build_script| Some(Artifact { files: vec!["/t/libapp-1f.rmeta".into()], build_script });
-        assert_eq!(read("compiler-artifact", "path+file:///w/app#0.0.0", "lib"), of(false));
-        assert_eq!(read("compiler-artifact", "path+file:///w/app#0.0.0", "custom-build"), of(true));
-        // As cargo wrote it before 1.77.
-        assert_eq!(read("compiler-artifact", "app 0.0.0 (path+file:///w/app)", "lib"), of(false));
-        assert_eq!(read("compiler-artifact", "registry+https://example.com/index#app@0.0.0", "lib"), None);
-        assert_eq!(read("build-script-executed", "path+file:///w/app#0.0.0", "lib"), None);
+        // The second is as cargo wrote it before 1.77.
+        for id in ["path+file:///w/app#0.0.0", "app 0.0.0 (path+file:///w/app)"] {
+            let files = vec!["/t/libapp-1f.rmeta".into()];
+            let expected = Artifact { package: id.into(), features: vec!["pg".into()], files, bench: true };
+            assert_eq!(read("compiler-artifact", id), Some(expected));
+        }
+        assert_eq!(read("compiler-artifact", "registry+https://example.com/index#app@0.0.0"), None);
+        assert_eq!(read("build-script-executed", "path+file:///w/app#0.0.0"), None);
     }
 }
