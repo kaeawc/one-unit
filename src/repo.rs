@@ -70,8 +70,9 @@ pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
     above.into_iter().filter(|dir| has_one(dir)).map(Path::to_owned).collect()
 }
 
-/// The workspace root and cargo's resolved graph for this platform: every package, with what it uses.
-pub(crate) fn workspace() -> anyhow::Result<(PathBuf, Vec<Node>)> {
+/// The workspace root and cargo's resolved graph for this platform, with default or all features: every package,
+/// with what it uses.
+pub(crate) fn workspace(all_features: bool) -> anyhow::Result<(PathBuf, Vec<Node>)> {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").stdin(Stdio::null()).output();
     let rustc = rustc.context("start rustc")?;
     let version = String::from_utf8_lossy(&rustc.stdout);
@@ -80,6 +81,7 @@ pub(crate) fn workspace() -> anyhow::Result<(PathBuf, Vec<Node>)> {
     // Resolving can write `Cargo.lock`, so this runs before the changed files are listed.
     let out = cargo()
         .args(["metadata", "--format-version", "1", "--filter-platform", host])
+        .args(all_features.then_some("--all-features"))
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()

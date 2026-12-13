@@ -59,17 +59,19 @@ impl Narrowed {
     /// The root `Cargo.toml` at `path` differs by these workspace dependencies, or by something that can't be told.
     pub(crate) fn manifest(&mut self, nodes: &[Node], path: PathBuf, keys: Option<&BTreeSet<String>>) {
         let Some(keys) = keys else { return };
-        let mut all_here = true;
+        let (mut listed, mut used_here) = (BTreeSet::new(), BTreeSet::new());
         for (i, node) in nodes.iter().enumerate() {
-            for (_, name) in node.lists.iter().filter(|(key, _)| keys.contains(key)) {
-                let used: Vec<_> = (0..nodes.len()).filter(|&used| nodes[used].krate.name == *name).collect();
-                all_here &= !used.is_empty();
+            for (key, name) in node.lists.iter().filter(|(key, _)| keys.contains(key)) {
+                listed.insert(key);
+                if node.deps.iter().any(|dep| nodes[dep.to].krate.name == *name) {
+                    used_here.insert(key);
+                }
                 self.seeds.insert(i);
-                self.seeds.extend(used);
+                self.seeds.extend((0..nodes.len()).filter(|&used| nodes[used].krate.name == *name));
             }
         }
-        // As in `lock`: nothing here checks one that isn't in the graph.
-        if all_here {
+        // As in `lock`: nothing here checks one that nobody who lists it uses in the graph.
+        if listed == used_here {
             self.files.push(path);
         }
     }
@@ -475,8 +477,8 @@ mod tests {
             ("off", Some("off"), true, &[]),
             ("lone", Some("lone"), true, &[]),
         ]);
-        // Optional, or for another platform: not in the graph, as `gone` is for everyone.
-        nodes[4].lists.extend([("dep-key".into(), "dep".into()), ("gone-key".into(), "gone".into())]);
+        // Optional, or for another platform: not in the graph, as `gone` is for everyone. `dep` is, but not by `dep-2`.
+        nodes[4].lists.extend([("dep-key", "dep"), ("gone-key", "gone"), ("dep-2", "dep")].map(|(k, n)| (k.into(), n.into())));
         let seeds = |key: &str| {
             let mut narrowed = Narrowed::default();
             narrowed.manifest(&nodes, "/w/Cargo.toml".into(), Some(&BTreeSet::from([key.to_owned()])));
@@ -488,9 +490,11 @@ mod tests {
         // By its key, not its name.
         assert_eq!(seeds("dep").seeds.len(), 0);
 
-        let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds("gone-key"), &[], &[]);
-        assert_eq!(names(&p).0, ["off"]);
-        assert_eq!(p.unchecked(), [Path::new("/w/Cargo.toml")]);
+        for (key, changed) in [("gone-key", &["off"][..]), ("dep-2", &["lists", "off", "through"])] {
+            let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds(key), &[], &[]);
+            assert_eq!(names(&p).0, changed, "{key}");
+            assert_eq!(p.unchecked(), [Path::new("/w/Cargo.toml")], "{key}");
+        }
     }
 
     #[test]

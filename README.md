@@ -37,6 +37,7 @@ one-unit doc rb-core                                    # broken links fail
 one-unit feature rb-db postgres                         # one feature, no default features
 one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
+one-unit affected origin/main --all-features            # the same, with the code behind features
 ```
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
@@ -57,6 +58,9 @@ their tests run too. Then, stopping at the first step that fails:
 
 1. `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
 2. `cargo test --no-fail-fast -p <changed>...`
+
+`--all-features` turns on every feature of every crate, in the graph and in both steps. Without it, code behind a
+feature that is off is not compiled, so a change that breaks only such code passes.
 
 Dependents are the members that use a changed crate in cargo's resolved graph for this platform, transitively,
 through `[patch]` and path crates outside the workspace as well. A dev-dependency edge adds its crate but goes
@@ -85,8 +89,8 @@ The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and nar
   feature that is off), or when anything but its packages is different.
 - **Root `Cargo.toml`:** the entries of `[workspace.dependencies]` that differ, every member that lists one, and
   every member that uses a package of its name through others. It can't be narrowed when another section is
-  different too (comments don't count), when one of them isn't in the graph, or when the merge base has no
-  `Cargo.lock`, which is where the other packages it moved show.
+  different too (comments don't count), when no crate that lists one uses it in the graph, or when the merge base
+  has no `Cargo.lock`, which is where the other packages it moved show.
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
@@ -118,8 +122,9 @@ git bisect run one-unit test rb::e2e serves_http
 
 - It runs cargo, so it is as fast as cargo's build cache lets it be.
 - Only tests using Rust's standard harness.
-- `affected` uses default features and this platform, and takes no cargo arguments: a feature one crate has and
-  a dependent lacks would read as a failure. A crate that uses a changed crate or package only for another
+- `affected` uses this platform, and default features or all of them: it takes no other cargo arguments, because a
+  feature one crate has and a dependent lacks would read as a failure. With `--all-features`, code that is only
+  there while a feature is off isn't checked. A crate that uses a changed crate or package only for another
   platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
 - `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
   sees, under `#[cfg(not(clippy))]`, isn't checked.

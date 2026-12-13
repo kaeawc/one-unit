@@ -70,6 +70,9 @@ enum Cmd {
         /// top level, in no crate or in one cargo doesn't load. Repeatable.
         #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ignore: Vec<String>,
+        /// Turn on every feature of every crate, for the graph, clippy and the tests.
+        #[arg(long)]
+        all_features: bool,
     },
 }
 
@@ -108,7 +111,7 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
             Ok((check(cmd, &package)?, format!("feature {package}/{feature}")))
         }
-        Cmd::Affected { base, ignore } => affected(&base, &ignore),
+        Cmd::Affected { base, ignore, all_features } => affected(&base, &ignore, all_features),
     }
 }
 
@@ -151,13 +154,14 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
 
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it.
 /// A passing run still says so when a changed file is one that no step covers.
-fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> {
+fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
-    let (root, nodes) = repo::workspace()?;
+    let (root, nodes) = repo::workspace(all_features)?;
     let merge_base = repo::merge_base(&top, base)?;
     let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+    let what = format!("affected {base}{}", if all_features { " --all-features" } else { "" });
 
     let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
     let narrowed = repo::narrow(&top, &merge_base, &root, &nodes, &files);
@@ -184,6 +188,7 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
     for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
         let mut cmd = cargo();
         cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
+        cmd.args(all_features.then_some("--all-features"));
         cmd.args(crates.iter().flat_map(|k| ["-p", &k.id]));
         if verb == "clippy" {
             // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
@@ -199,7 +204,7 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
                 let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
             }
-            return Ok((Verdict::Failed, format!("affected {base}: {verb} {}", names(&crates))));
+            return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&crates))));
         }
     }
 
@@ -210,7 +215,7 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
     if !plan.dependents.is_empty() {
         ran.push(format!("clippy {}", names(&dependents)));
     }
-    let ran = format!("affected {base}: {}", ran.join("; "));
+    let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
     anyhow::ensure!(unchecked.is_empty(), "can't tell, {} changed and no step covers it ({ran})", shown(&unchecked));
     Ok((Verdict::Passed, ran))
