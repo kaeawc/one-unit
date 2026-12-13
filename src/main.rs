@@ -443,6 +443,45 @@ fn recheck(
     Ok(Some((Verdict::Passed, format!("clippy and test {}{with}", names(&shared)))))
 }
 
+/// Which of the changed files nothing compiled, and which the tests ran without; or the step that failed.
+type Covered = Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), &'static str>;
+
+/// Builds the tests of the changed crates, then runs them while clippy lints the changed crates and their dependents: cargo
+/// holds the build directory's lock while it builds, not while the tests run, so clippy goes on in the time the tests take.
+/// `None` if the tests don't build: the steps then run one after the other, and clippy is the one to say what is wrong.
+fn overlap(root: &Path, plan: &affected::Plan, all_features: bool) -> anyhow::Result<Option<Covered>> {
+    let mut no_run = step("test", &plan.changed, all_features);
+    no_run.args(["--no-run", "--message-format", "json-render-diagnostics"]);
+    let (built_status, built) = compile(no_run)?;
+    if !passed("test", built_status)? {
+        return Ok(None);
+    }
+    let mut tests = step("test", &plan.changed, all_features).spawn().context("start cargo")?;
+    let lint = [&plan.changed[..], &plan.dependents].concat();
+    let linted = compile(step("clippy", &lint, all_features));
+    // The tests are waited for either way.
+    let tested = tests.wait().context("wait for cargo");
+    let (linted_status, linted) = linted?;
+    let tested = tested?;
+    if !passed("clippy", linted_status)? {
+        return Ok(Some(Err("clippy")));
+    }
+    let unread = repo::unread(root, &plan.sources, &linted.iter().collect::<Vec<_>>());
+    if !passed("test", tested)? {
+        return Ok(Some(Err("test")));
+    }
+    let mut untested = BTreeSet::new();
+    // Clippy ran with the dependents, and so with the features they ask for. The tests ran without.
+    if !all_features && !plan.dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
+        // Named: a file that clippy read with other features than the tests have, and that no test read.
+        let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
+        let others = repo::unread(root, &plan.sources, &linted.iter().filter(other).collect::<Vec<_>>());
+        untested = repo::unread(root, &plan.sources, &built.iter().collect::<Vec<_>>());
+        untested.retain(|file| !others.contains(file));
+    }
+    Ok(Some(Ok((unread, untested))))
+}
+
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
@@ -471,37 +510,30 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
 
     // Clippy type-checks the dependents too, and in one run, so nothing is built a second time for them.
     let steps = [("clippy", [&plan.changed[..], &plan.dependents].concat()), ("test", plan.changed.clone())];
-    let mut linted = Vec::new();
     let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
-    for (verb, crates) in steps.iter().filter(|(_, crates)| !crates.is_empty()) {
-        let mut cmd = step(verb, crates, all_features);
-        let status = if *verb == "clippy" {
-            let (status, artifacts) = compile(cmd)?;
-            linted = artifacts;
-            if status.success() {
-                unread = repo::unread(root, &plan.sources, &linted.iter().collect::<Vec<_>>());
-            }
-            status
-        } else if !all_features && !plan.dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
-            // Clippy ran with the dependents, and so with the features they ask for. The tests run without.
-            let mut no_run = cargo();
-            no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
-            let (status, built) = compile(no_run)?;
-            if status.success() {
-                // Named: a file that clippy read with other features than the tests have, and that no test read.
-                let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
-                let others = repo::unread(root, &plan.sources, &linted.iter().filter(other).collect::<Vec<_>>());
-                untested = repo::unread(root, &plan.sources, &built.iter().collect::<Vec<_>>());
-                untested.retain(|file| !others.contains(file));
-                cmd.status().context("start cargo")?
-            } else {
-                status
-            }
-        } else {
-            cmd.status().context("start cargo")?
-        };
-        if !passed(verb, status)? {
+    let overlapped = if plan.changed.is_empty() { None } else { overlap(root, &plan, all_features)? };
+    match overlapped {
+        Some(Err(verb)) => {
+            let crates = if verb == "clippy" { &steps[0].1 } else { &steps[1].1 };
             return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(crates))));
+        }
+        Some(Ok((read, tested))) => (unread, untested) = (read, tested),
+        None => {
+            for (verb, crates) in steps.iter().filter(|(_, crates)| !crates.is_empty()) {
+                let mut cmd = step(verb, crates, all_features);
+                let status = if *verb == "clippy" {
+                    let (status, artifacts) = compile(cmd)?;
+                    if status.success() {
+                        unread = repo::unread(root, &plan.sources, &artifacts.iter().collect::<Vec<_>>());
+                    }
+                    status
+                } else {
+                    cmd.status().context("start cargo")?
+                };
+                if !passed(verb, status)? {
+                    return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(crates))));
+                }
+            }
         }
     }
 
