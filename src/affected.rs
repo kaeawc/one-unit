@@ -59,12 +59,18 @@ impl Narrowed {
     /// The root `Cargo.toml` at `path` differs by these workspace dependencies, or by something that can't be told.
     pub(crate) fn manifest(&mut self, nodes: &[Node], path: PathBuf, keys: Option<&BTreeSet<String>>) {
         let Some(keys) = keys else { return };
-        self.files.push(path);
+        let mut all_here = true;
         for (i, node) in nodes.iter().enumerate() {
             for (_, name) in node.lists.iter().filter(|(key, _)| keys.contains(key)) {
+                let used: Vec<_> = (0..nodes.len()).filter(|&used| nodes[used].krate.name == *name).collect();
+                all_here &= !used.is_empty();
                 self.seeds.insert(i);
-                self.seeds.extend((0..nodes.len()).filter(|&used| nodes[used].krate.name == *name));
+                self.seeds.extend(used);
             }
+        }
+        // As in `lock`: nothing here checks one that isn't in the graph.
+        if all_here {
+            self.files.push(path);
         }
     }
 }
@@ -226,7 +232,7 @@ mod tests {
                 dir: dir.map(|d| Path::new("/w").join(d)),
                 member,
                 deps: deps.iter().map(|&(used, dev)| Dep { to: index(used), dev }).collect(),
-                lists: deps.iter().map(|&(used, _)| (format!("{used}-key"), used.into())).collect(),
+                lists: deps.iter().filter(|_| dir.is_some()).map(|&(used, _)| (format!("{used}-key"), used.into())).collect(),
             })
             .collect()
     }
@@ -448,7 +454,12 @@ mod tests {
         let p = plan_of_lock(&nodes, &[("lone", "0.0.0"), ("deep", "0.0.1")]);
         assert_eq!(names(&p).0, ["lone"]);
         assert_eq!(p.unchecked(), [Path::new("/w/Cargo.lock")]);
+        // Nor is the same one from another source.
+        let fork = Locked { name: "deep".into(), version: "0.0.0".into(), source: Some("fork".into()) };
         let mut narrowed = Narrowed::default();
+        narrowed.lock(&nodes, "/w/Cargo.lock".into(), Some(&[fork]));
+        assert_eq!(narrowed, Narrowed::default());
+
         narrowed.lock(&nodes, "/w/Cargo.lock".into(), None);
         narrowed.manifest(&nodes, "/w/Cargo.toml".into(), None);
         assert_eq!(narrowed, Narrowed::default());
@@ -464,8 +475,8 @@ mod tests {
             ("off", Some("off"), true, &[]),
             ("lone", Some("lone"), true, &[]),
         ]);
-        // Optional, or for another platform: not in the graph.
-        nodes[4].lists.push(("dep-key".into(), "dep".into()));
+        // Optional, or for another platform: not in the graph, as `gone` is for everyone.
+        nodes[4].lists.extend([("dep-key".into(), "dep".into()), ("gone-key".into(), "gone".into())]);
         let seeds = |key: &str| {
             let mut narrowed = Narrowed::default();
             narrowed.manifest(&nodes, "/w/Cargo.toml".into(), Some(&BTreeSet::from([key.to_owned()])));
@@ -476,6 +487,10 @@ mod tests {
         assert_eq!(p.unchecked().len(), 0);
         // By its key, not its name.
         assert_eq!(seeds("dep").seeds.len(), 0);
+
+        let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds("gone-key"), &[], &[]);
+        assert_eq!(names(&p).0, ["off"]);
+        assert_eq!(p.unchecked(), [Path::new("/w/Cargo.toml")]);
     }
 
     #[test]

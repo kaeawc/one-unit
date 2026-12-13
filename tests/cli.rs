@@ -447,11 +447,15 @@ fn affected_narrows_the_lock_file_to_the_crates_that_use_what_changed() {
     assert_eq!(code, Some(0), "{err}");
     assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
 
-    // Its tests ran.
+    // Its tests ran. Committed on a branch, it is the same change.
     ws.dep("2.0.0");
+    ws.git(&["switch", "--quiet", "--create", "bump"]);
+    ws.lock();
+    ws.commit("dep 2");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: test lone ("), "{err}");
+    ws.git(&["switch", "--quiet", "main"]);
 
     // A new edge in a member is a change to that member.
     ws.dep("1.0.0");
@@ -516,6 +520,20 @@ fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependenc
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("can't tell, Cargo.toml changed and no step covers it"), "{err}");
+
+    // Without a lockfile to compare, what else the change moved doesn't show.
+    ws.reset();
+    let more = root("lib = { package = \"dep\", path = \"../dep\", default-features = false }\n", "");
+    ws.git(&["switch", "--quiet", "--create", "ignored"]);
+    ws.git(&["rm", "--quiet", "--cached", "Cargo.lock"]);
+    ws.write(".gitignore", "Cargo.lock\n");
+    ws.commit("no lock file");
+    ws.write("Cargo.toml", &more);
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("can't tell, no changed file belongs to a crate (workspace-wide: Cargo.toml)"), "{err}");
+    ws.reset();
+    ws.git(&["switch", "--quiet", "main"]);
 
     // A comment affects nothing, and is nothing to vouch for.
     ws.reset();

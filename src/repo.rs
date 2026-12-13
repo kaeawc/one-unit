@@ -43,15 +43,17 @@ pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<
 /// What the changes to `Cargo.lock` and the root `Cargo.toml` come down to. One that can't be read, or has no old
 /// text, stays what it is without this: a file that can break any crate.
 pub(crate) fn narrow(top: &Path, merge_base: &str, root: &Path, nodes: &[Node], changed: &[PathBuf]) -> Narrowed {
+    let old = |path: &Path| git(top, &["show", &format!("{merge_base}:{}", path.strip_prefix(top).ok()?.display())]).ok();
     let texts = |path: &Path| {
         changed.iter().find(|c| *c == path)?;
-        let new = fs::read_to_string(path).ok()?;
-        let old = git(top, &["show", &format!("{merge_base}:{}", path.strip_prefix(top).ok()?.display())]).ok()?;
-        Some((old, new))
+        Some((old(path)?, fs::read_to_string(path).ok()?))
     };
     let (lock, manifest) = (root.join("Cargo.lock"), root.join("Cargo.toml"));
     let packages = texts(&lock).and_then(|(old, new)| deps::changed_packages(&old, &new));
-    let keys = texts(&manifest).and_then(|(old, new)| deps::changed_workspace_deps(&old, &new));
+    let keys = texts(&manifest)
+        // One dependency can move another, and only a lockfile that git knows shows that.
+        .filter(|_| old(&lock).is_some())
+        .and_then(|(old, new)| deps::changed_workspace_deps(&old, &new));
     let mut narrowed = Narrowed::default();
     narrowed.lock(nodes, lock, packages.as_deref());
     narrowed.manifest(nodes, manifest, keys.as_ref());

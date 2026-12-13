@@ -85,7 +85,8 @@ The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and nar
   feature that is off), or when anything but its packages is different.
 - **Root `Cargo.toml`:** the entries of `[workspace.dependencies]` that differ, every member that lists one, and
   every member that uses a package of its name through others. It can't be narrowed when another section is
-  different too; comments don't count.
+  different too (comments don't count), when one of them isn't in the graph, or when the merge base has no
+  `Cargo.lock`, which is where the other packages it moved show.
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
@@ -124,7 +125,9 @@ git bisect run one-unit test rb::e2e serves_http
   sees, under `#[cfg(not(clippy))]`, isn't checked.
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
   So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
-  there while a feature is off.
+  there while a feature is off. Nor does it look for crates that only share a dependency with the change: when the
+  change makes that dependency gain or lose a feature, they build as before on their own, and can still break in
+  a build of the whole workspace.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
