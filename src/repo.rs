@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::Context;
 
 use crate::affected::{Dep, Krate, Narrowed, Node};
+use crate::depinfo::{self, Artifact};
 use crate::{cargo, deps};
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
@@ -68,6 +69,33 @@ pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
         manifest.is_file() || changed.binary_search(&manifest).is_ok()
     };
     above.into_iter().filter(|dir| has_one(dir)).map(Path::to_owned).collect()
+}
+
+/// Those of `sources` that rustc didn't read for any of `artifacts`. One that is gone has nothing left to compile.
+/// An artifact whose dep-info can't be found or read counts as having read nothing.
+pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[Artifact]) -> BTreeSet<PathBuf> {
+    let mut unread: BTreeSet<PathBuf> = sources.iter().filter(|s| !matches!(s.try_exists(), Ok(false))).cloned().collect();
+    if unread.is_empty() {
+        return unread;
+    }
+    let dep_infos = artifacts.iter().flat_map(|artifact| {
+        let mut own: Vec<_> = artifact.files.iter().filter_map(|f| depinfo::path(f)).filter(|d| d.is_file()).collect();
+        if own.is_empty() && artifact.build_script {
+            // Older cargos name a renamed copy, `build-script-build`, in a directory of its own.
+            let beside = artifact.files.iter().filter_map(|f| fs::read_dir(f.parent()?).ok()).flatten().flatten();
+            own.extend(beside.map(|entry| entry.path()).filter(|p| p.extension().is_some_and(|e| e == "d")));
+        }
+        own
+    });
+    let read: BTreeSet<_> = dep_infos.flat_map(|d| depinfo::sources(&fs::read_to_string(d).unwrap_or_default(), root)).collect();
+    unread.retain(|s| !read.contains(s));
+    if !unread.is_empty() {
+        // `src/../x.rs`, or a symlink: rustc read both the link and what it leads to.
+        let link = |r: &PathBuf| Some(r.parent()?.canonicalize().ok()?.join(r.file_name()?));
+        let resolved: BTreeSet<_> = read.iter().flat_map(|r| [link(r), r.canonicalize().ok()]).flatten().collect();
+        unread.retain(|s| !resolved.contains(s));
+    }
+    unread
 }
 
 /// The workspace root and cargo's resolved graph for this platform, with default or all features: every package,

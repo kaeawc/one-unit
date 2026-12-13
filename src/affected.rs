@@ -92,6 +92,8 @@ pub(crate) struct Plan {
     pub(crate) unloaded: Vec<PathBuf>,
     /// Files in no crate, and not ignored.
     pub(crate) outside: Vec<PathBuf>,
+    /// Changed `.rs` files of members, not ignored: clippy covers one only by compiling it.
+    pub(crate) sources: Vec<PathBuf>,
     pub(crate) members: usize,
 }
 
@@ -123,7 +125,7 @@ pub(crate) fn plan(
 ) -> Plan {
     let mut touched = BTreeSet::new();
     let (mut wide, mut path_crates, mut outside) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut unloaded = BTreeSet::new();
+    let (mut unloaded, mut sources) = (BTreeSet::new(), BTreeSet::new());
     for path in changed {
         // A root package owns these too: in a repository of one crate, that is every crate.
         let is_wide = config_dir(root, path).is_some_and(|dir| !in_one_member(nodes, &dir));
@@ -138,6 +140,8 @@ pub(crate) fn plan(
             let inner = |m: &PathBuf| path.starts_with(m) && nodes[o].dir.as_ref().is_some_and(|d| m != d && m.starts_with(d));
             if !ignored && manifests.iter().any(inner) {
                 unloaded.insert(path.clone());
+            } else if !ignored && nodes[o].member && path.extension().is_some_and(|e| e == "rs") {
+                sources.insert(path.clone());
             }
         }
         for &i in &hit {
@@ -185,6 +189,7 @@ pub(crate) fn plan(
         path_crates: path_crates.into_iter().collect(),
         unloaded: unloaded.into_iter().collect(),
         outside: outside.into_iter().collect(),
+        sources: sources.into_iter().collect(),
         members: nodes.iter().filter(|n| n.member).count(),
     }
 }
@@ -361,6 +366,18 @@ mod tests {
         assert_eq!(names(&p).0, ["a", "root"], "the crate around it may test with it");
         assert_eq!(p.unchecked(), [Path::new("/w/fuzz/src/lib.rs")]);
         assert_eq!(plan_ignoring(&nodes, &["fuzz/src/lib.rs"], &["fuzz"]).unchecked().len(), 0);
+    }
+
+    #[test]
+    fn a_source_file_of_a_member_has_to_be_compiled_unless_ignored() {
+        let nodes = graph(&[("root", Some(""), true, &[]), ("a", Some("a"), true, &[]), ("mid", Some("vendor/mid"), false, &[])]);
+        // The other three have a reason of their own, or are no source.
+        let all = ["a/src/x.rs", "build.rs", "fuzz/src/lib.rs", "vendor/mid/src/lib.rs", "a/README.md"];
+        assert_eq!(files(&plan_of(&nodes, &all).sources), ["a/src/x.rs", "build.rs"]);
+        let p = plan_ignoring(&nodes, &all, &["a/src"]);
+        assert_eq!(files(&p.sources), ["build.rs"]);
+        assert_eq!(names(&p).0, ["a", "root"], "its crate is still checked");
+        assert_eq!(plan_of(&nodes[1..], &["x.rs"]).sources.len(), 0, "in no crate");
     }
 
     #[test]

@@ -1,20 +1,23 @@
 //! Runs one test, or lints one crate, and says whether it passed.
 
 mod affected;
+mod depinfo;
 mod deps;
 mod repo;
 mod unit;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Instant;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use affected::Krate;
+use depinfo::Artifact;
 use unit::{Tally, Unit, Verdict};
 
 #[derive(Parser)]
@@ -67,7 +70,7 @@ enum Cmd {
         /// working tree.
         base: String,
         /// A file, or everything under a directory, that can't affect any crate: a path from the git
-        /// top level, in no crate or in one cargo doesn't load. Repeatable.
+        /// top level, in no crate, in one cargo doesn't load, or of a source file nothing compiles. Repeatable.
         #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ignore: Vec<String>,
         /// Turn on every feature of every crate, for the graph, clippy and the tests.
@@ -152,8 +155,26 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
     Ok(if known.success() { Verdict::Failed } else { Verdict::Unknown("no such crate, or the workspace doesn't load") })
 }
 
+/// Runs cargo and returns what it compiled, now or before. The user sees what they would without the JSON: what cargo
+/// says on stderr, and on stdout what a macro printed.
+fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
+    let mut child = cmd.stdout(Stdio::piped()).spawn().context("start cargo")?;
+    let mut artifacts = Vec::new();
+    for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
+        let mut line = line?;
+        match serde_json::from_slice::<serde_json::Value>(&line) {
+            Ok(message) if message["reason"].is_string() => artifacts.extend(depinfo::artifact(&message)),
+            _ => {
+                line.push(b'\n');
+                std::io::stdout().write_all(&line)?;
+            }
+        }
+    }
+    Ok((child.wait()?, artifacts))
+}
+
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it.
-/// A passing run still says so when a changed file is one that no step covers.
+/// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
 fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
@@ -185,16 +206,23 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             format!(" (workspace-wide: {})", shown(&plan.workspace_wide.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
         }
     );
+    let mut unread = BTreeSet::new();
     for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
         let mut cmd = cargo();
         cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
         cmd.args(all_features.then_some("--all-features"));
         cmd.args(crates.iter().flat_map(|k| ["-p", &k.id]));
-        if verb == "clippy" {
+        let status = if verb == "clippy" {
             // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
-            cmd.args(["--", "-D", "warnings"]);
-        }
-        let status = cmd.status().context("start cargo")?;
+            cmd.args(["--message-format", "json-render-diagnostics", "--", "-D", "warnings"]);
+            let (status, artifacts) = compile(cmd)?;
+            if status.success() {
+                unread = repo::unread(&root, &plan.sources, &artifacts);
+            }
+            status
+        } else {
+            cmd.status().context("start cargo")?
+        };
         if !status.success() {
             // Cargo that never got to compile is not a crate that failed.
             // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
@@ -217,6 +245,15 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     }
     let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
-    anyhow::ensure!(unchecked.is_empty(), "can't tell, {} changed and no step covers it ({ran})", shown(&unchecked));
+    let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
+    let mut reasons = Vec::new();
+    if !unchecked.is_empty() {
+        reasons.push(format!("{} changed and no step covers it", shown(&unchecked)));
+    }
+    if !unread.is_empty() {
+        let hint = if all_features { "" } else { " (try --all-features)" };
+        reasons.push(format!("{} changed and nothing compiled it{hint}", shown(&unread)));
+    }
+    anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran))
 }
