@@ -10,7 +10,8 @@ mod unit;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{BufRead, BufReader, PipeReader, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
@@ -24,7 +25,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use affected::Krate;
 use depinfo::Artifact;
 use range::Range;
-use unit::{Tally, Tests, Unit, Verdict};
+use unit::{Extra, Tally, Tests, Unit, Verdict};
 
 #[derive(Parser)]
 #[command(
@@ -57,7 +58,8 @@ enum Cmd {
         /// out), in a worktree of its own, until one fails.
         #[arg(long, value_name = "GOOD..BAD")]
         range: Option<Range>,
-        /// More arguments for cargo, such as `--features postgres`.
+        /// More arguments for cargo, such as `--features postgres`. After another `--`, flags for the test harness, such
+        /// as `--nocapture`.
         #[arg(last = true)]
         cargo: Vec<OsString>,
     },
@@ -132,6 +134,7 @@ pub(crate) fn say(line: &str) {
 fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
     match command {
         Cmd::Test { unit, names, jobs, range, cargo } => {
+            let extra = Extra::read(cargo).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
             let names: BTreeSet<String> = names.into_iter().collect();
             let tests = match unit {
                 Source::Stdin if names.is_empty() && range.is_none() => read_stdin()?,
@@ -139,12 +142,12 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
                 Source::Unit(_) if names.is_empty() => misuse(ErrorKind::MissingRequiredArgument, "name at least one test"),
                 Source::Unit(unit) => Tests::from([(unit, names)]),
             };
-            let Some(range) = range else { return list::run(&tests, &cargo, jobs) };
+            let Some(range) = range else { return list::run(&tests, &extra, jobs) };
             let Some((unit, names)) = tests.first_key_value().filter(|(_, names)| names.len() == 1) else {
                 misuse(ErrorKind::ArgumentConflict, "--range takes one test");
             };
-            refuse_paths(&cargo);
-            walk(&list::title(unit, names), || test_command(unit, names, &cargo), &range)
+            refuse_paths(&extra.cargo);
+            walk(&list::title(unit, names), || test_command(unit, names, &extra), &range)
         }
         Cmd::Clippy { package, cargo: extra } => {
             let mut cmd = cargo();
@@ -170,16 +173,16 @@ pub(crate) fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-/// What `extra` has after a `--` of its own is for the harness. It goes last, so that the names stay exact.
-pub(crate) fn test_command(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString]) -> Command {
-    let (extra, harness) = extra.split_at(extra.iter().position(|arg| arg == "--").unwrap_or(extra.len()));
+pub(crate) fn test_command(unit: &Unit, names: &BTreeSet<String>, extra: &Extra) -> Command {
     let mut cmd = cargo();
-    cmd.arg("test").args(unit.cargo_args()).args(extra);
-    cmd.args(["--", "--exact"]).args(names).args(harness.iter().skip(1));
+    // Cargo takes one name itself. With ours there it refuses one among the user's arguments, which would be one more test
+    // to run and could stand in for a named one that is missing.
+    cmd.arg("test").args(unit.cargo_args()).args(names.first()).args(&extra.cargo);
+    cmd.args(["--", "--exact"]).args(names.iter().skip(1)).args(&extra.harness);
     cmd
 }
 
-/// Runs the tests and passes their output through, reading the harness's own count: a name that
+/// Runs one test and passes its output through, reading the harness's own count: a name that
 /// matches nothing exits 0 in cargo, and must not pass here. The second part is whether cargo succeeded.
 pub(crate) fn stream(mut cmd: Command) -> anyhow::Result<(Tally, bool)> {
     let mut child = cmd.stdout(Stdio::piped()).spawn().context("start cargo")?;
@@ -188,10 +191,64 @@ pub(crate) fn stream(mut cmd: Command) -> anyhow::Result<(Tally, bool)> {
     for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
         let line = line?;
         tally.read(&String::from_utf8_lossy(&line));
-        out.write_all(&line)?;
-        out.write_all(b"\n")?;
+        // Nobody reading it doesn't change the answer, and cargo still has to finish.
+        drop(out.write_all(&line).and_then(|()| out.write_all(b"\n")));
     }
     Ok((tally, child.wait()?.success()))
+}
+
+/// Runs cargo without stdin and returns its output, passing it through as it comes if `live`. The tests can't tell the two
+/// apart.
+///
+/// It ends when cargo does, and not when the pipes close: a process that a test left behind can hold them open for good.
+/// When cargo has ended, all that it and the tests wrote is in the pipes, and the mark goes in behind it.
+pub(crate) fn output(mut cmd: Command, live: bool) -> anyhow::Result<Output> {
+    let (out, mut out_end) = std::io::pipe()?;
+    let (err, mut err_end) = std::io::pipe()?;
+    cmd.stdin(Stdio::null()).stdout(out_end.try_clone()?).stderr(err_end.try_clone()?);
+    let mut child = cmd.spawn().context("start cargo")?;
+    // No test can know it. It is short enough to go in whole, whoever else writes.
+    let mark = format!("one-unit-{:016x}\n", RandomState::new().build_hasher().finish());
+    let mark = mark.as_bytes();
+    let (status, stdout, stderr) = std::thread::scope(|scope| {
+        let stdout = scope.spawn(|| read_to(mark, out, live.then(std::io::stdout)));
+        let stderr = scope.spawn(|| read_to(mark, err, live.then(std::io::stderr)));
+        let status = child.wait();
+        // Before anything can return: the readers wait for it.
+        for end in [&mut out_end, &mut err_end] {
+            // What a test started can have made the pipe non-blocking, and then a full one is an error. On any other, the
+            // reader is gone.
+            while end.write_all(mark).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) {
+                std::thread::yield_now();
+            }
+        }
+        (status, stdout.join(), stderr.join())
+    });
+    let read = |bytes: std::thread::Result<std::io::Result<Vec<u8>>>| {
+        bytes.map_err(|_| anyhow::anyhow!("a thread panicked"))?.context("read cargo's output")
+    };
+    Ok(Output { status: status?, stdout: read(stdout)?, stderr: read(stderr)? })
+}
+
+fn read_to(mark: &[u8], pipe: PipeReader, mut live: Option<impl Write>) -> std::io::Result<Vec<u8>> {
+    let mut pipe = BufReader::new(pipe);
+    let mut all = Vec::new();
+    loop {
+        let start = all.len();
+        let n = pipe.read_until(b'\n', &mut all)?;
+        // Its line can begin with the end of an output that has no newline.
+        let end = all.ends_with(mark);
+        if end {
+            all.truncate(all.len() - mark.len());
+        }
+        if let Some(to) = &mut live {
+            // Nobody reading it doesn't change the answer.
+            drop(to.write_all(&all[start..]).and_then(|()| to.flush()));
+        }
+        if end || n == 0 {
+            return Ok(all);
+        }
+    }
 }
 
 /// Prints each command's whole output, with nothing in between.

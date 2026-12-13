@@ -45,6 +45,11 @@ one-unit affected origin/main --all-features            # the same, with the cod
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
 
+After a second `--` come flags for the test harness: `one-unit test rb::e2e serves_http -- -- --nocapture`. Anything there
+that is neither a flag nor a flag's value is bad usage: the harness would run it as one more test, and it could stand in
+for a named one that is missing. Cargo refuses such a name before the second `--`, and that is 125. The names are always
+matched exactly, with or without `--exact`.
+
 ## Several tests
 
 Several tests of one unit (a crate's library, a test target or a binary) run in one process, each once. `-` reads the
@@ -60,7 +65,9 @@ one-unit: FAILED: base, 3 tests (0.16 s)
 Tests in one process share its memory, environment and working directory. So after a failure, each test that isn't known
 to have passed runs again alone, and gets a line: it fails alone too, or it only fails together with others. If the process
 died, the tests that had no result yet and pass alone are counted in one line. It is a failure either way. A name that
-matches no test and an ignored test are named, and are 125.
+matches no test, an ignored test and one that a flag such as `--skip` left out are named, and are 125.
+
+Several tests get no stdin, and their stderr is a pipe, the first time and again alone. One test alone gets yours.
 
 With several units, each unit's output is printed whole when it ends, and a failure doesn't stop the others. At the end each
 unit gets a line, and the last line is the answer for all: 1 if one failed, else 125 if one can't tell, else 0. As many
@@ -173,8 +180,8 @@ It is a fast check before CI, not a replacement for it.
 | --- | --- |
 | 0 | It ran and passed |
 | 1 | It ran and failed |
-| 2 | Bad usage, such as a line on stdin that isn't `unit name` |
-| 125 | Can't tell: no such test or crate, the test is ignored, it didn't build, or stdin names no test or can't be read |
+| 2 | Bad usage, such as a line on stdin that isn't `unit name`, or a test's name after a second `--` |
+| 125 | Can't tell: no such test or crate, the test is ignored, it didn't build, the test harness left no summary of its own, or stdin names no test or can't be read |
 
 With `--range`, 0 is a pass at the bad commit with no failure before it, and 1 is a commit that fails after the good
 one. 125 is a good commit that already fails, no answer at the bad one and no failure before it, an unknown
@@ -203,6 +210,10 @@ git bisect run one-unit test rb::e2e serves_http
   can have turned on more, and then the first run builds some crates again. After an edit the units wait for each
   other's builds.
 - A list has no time limit for a test, and doesn't read nextest's configuration.
+- Nextest reports a process that a test left running. `one-unit` doesn't. With several tests it doesn't wait for it
+  either. One test alone does, if the process holds stdout, and so does `--range`.
+- A test can print what looks like the harness's output. With `--nocapture`, one that prints `running 1 test` and no
+  summary can be 125 although it passed.
 - After a failure, the tests without a result run again one after another. If a process with many tests died early,
   that is many runs.
 - `--range` runs every commit in turn, up to the first that fails, on this platform and with the same cargo

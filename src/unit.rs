@@ -1,6 +1,7 @@
 //! What to run, and what the test harness said about it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::str::FromStr;
 
@@ -86,6 +87,42 @@ pub(crate) fn read_list(list: &str) -> Result<Tests, String> {
     Ok(tests)
 }
 
+/// What the user gave besides the tests: for cargo, and after a `--` of its own for the harness.
+#[derive(Debug, Default)]
+pub(crate) struct Extra {
+    pub(crate) cargo: Vec<OsString>,
+    pub(crate) harness: Vec<OsString>,
+}
+
+/// The harness's flags that take the argument after them (`<test binary> --help`).
+const TAKES_VALUE: [&str; 7] = ["--color", "--format", "--logfile", "--shuffle-seed", "--skip", "--test-threads", "-Z"];
+
+impl Extra {
+    /// The harness runs each argument that is neither a flag nor a flag's value as one more test, which would be counted
+    /// in place of a named one that is missing. So such an argument is an error.
+    pub(crate) fn read(mut cargo: Vec<OsString>) -> Result<Self, String> {
+        let at = cargo.iter().position(|arg| arg == "--").unwrap_or(cargo.len());
+        let mut rest = cargo.split_off(at).into_iter().skip(1);
+        let mut harness = Vec::new();
+        while let Some(arg) = rest.next() {
+            let text = arg.to_string_lossy();
+            if !text.starts_with('-') || text == "-" || text == "--" {
+                return Err(format!(
+                    "`{text}` after the second `--` is neither a flag nor a flag's value: name every test before the first"
+                ));
+            }
+            // Ours is always there, and the harness takes only one.
+            if text == "--exact" {
+                continue;
+            }
+            let value = if TAKES_VALUE.contains(&&*text) { rest.next() } else { None };
+            harness.push(arg);
+            harness.extend(value);
+        }
+        Ok(Self { cargo, harness })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Passed,
@@ -121,6 +158,12 @@ impl fmt::Display for Verdict {
 #[derive(Default)]
 pub(crate) struct Tally {
     started: Option<u32>,
+    /// How many tests each harness that has no summary yet started: cargo's, and above it what a test printed, perhaps by
+    /// running another harness.
+    open: Vec<u32>,
+    /// Some summary was there, if not the one of cargo's harness.
+    summary: bool,
+    /// How many passed and failed. Of several binaries (`-- -p other`), the fewest that passed in one.
     result: Option<(u32, u32)>,
     /// The end of each `test <name> ... <end>` line. It tells which test to look at again and what to say of it, and
     /// is never the verdict: a test can print such a line, or print something in the middle of one.
@@ -138,17 +181,30 @@ impl Tally {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("running ") {
             let count = rest.strip_suffix(" tests").or_else(|| rest.strip_suffix(" test"));
-            // Only the harness's first line: a test may print anything after it.
-            if let (None, Some(Ok(n))) = (self.started, count.map(str::parse)) {
-                self.started = Some(n);
+            if let Some(Ok(n)) = count.map(str::parse) {
+                // Only the harness's first line: a test may print anything after it.
+                self.started.get_or_insert(n);
+                self.open.push(n);
             }
         } else if let Some(rest) = line.strip_prefix("test result: ") {
             let count = |what: &str| {
                 let (before, _) = rest.split_once(what)?;
                 before.rsplit([' ', '.']).find(|s| !s.is_empty())?.parse().ok()
             };
+            let of = |what: &str| count(what).unwrap_or(0);
             if let (Some(passed), Some(failed)) = (count(" passed;"), count(" failed;")) {
-                self.result = Some((passed, failed));
+                self.summary = true;
+                // It belongs to the last harness that started as many tests as it has results.
+                let all: u32 = [passed, failed, of(" ignored;"), of(" measured;")].iter().fold(0, |sum, n| sum.saturating_add(*n));
+                match self.open.iter().rposition(|n| *n == all) {
+                    Some(0) => {
+                        self.open.clear();
+                        let (fewest, failures) = self.result.unwrap_or((passed, 0));
+                        self.result = Some((fewest.min(passed), failures.saturating_add(failed)));
+                    }
+                    Some(i) => drop(self.open.remove(i)),
+                    None => {}
+                }
             }
         } else if let Some((name, end)) = line.strip_prefix("test ").and_then(|rest| rest.split_once(" ... ")) {
             let name = name.strip_suffix(" - should panic").unwrap_or(name);
@@ -165,9 +221,14 @@ impl Tally {
         self.started.is_some()
     }
 
-    /// It got to its last line.
-    pub(crate) fn finished(&self) -> bool {
-        self.result.is_some()
+    /// How many failed, if it got to its last line.
+    pub(crate) fn failed(&self) -> Option<u32> {
+        self.result.map(|(_, failed)| failed)
+    }
+
+    /// It said of some test how it ended.
+    pub(crate) fn tells_ends(&self) -> bool {
+        !self.ends.is_empty()
     }
 
     /// The answer for `asked` different names in one process.
@@ -181,6 +242,8 @@ impl Tally {
             (Some(0), _) => Verdict::NoTest,
             (Some(_), Some((0, 0))) if asked == 1 => Verdict::Unknown("the test is ignored"),
             (Some(_), Some((_, 0))) if cargo_ok => Verdict::Passed,
+            // A test ran another harness and left the process, or it printed a line that looks like a harness's first.
+            (Some(_), None) if cargo_ok && self.summary => Verdict::Unknown("the last summary isn't the test harness's own"),
             // A failure, or the process died before it could report one.
             (Some(_), _) => Verdict::Failed,
         }
@@ -257,6 +320,56 @@ mod tests {
         assert_eq!(verdict(3, 3, 0, false), Verdict::Failed, "it died after its last test");
         assert_eq!(Tally::of(b"running 3 tests\ntest a ... ok").verdict(true, 3), Verdict::Failed, "it left early");
         assert_eq!(Tally::of(b"").verdict(false, 3).code(), 125);
+    }
+
+    #[test]
+    fn a_summary_of_another_harness_is_not_the_answer() {
+        let verdict = |lines: &str, asked: usize| {
+            let summary = |line: &str| {
+                let (passed, failed) = line.split_once('/')?;
+                Some(format!("test result: ok. {passed} passed; {failed} failed; 0 ignored; 0 measured; 3 filtered out"))
+            };
+            let out: Vec<_> = lines.split(' ').map(|l| summary(l).unwrap_or_else(|| format!("running {l} tests"))).collect();
+            Tally::of(out.join("\n").as_bytes()).verdict(true, asked)
+        };
+        // A test ran a harness, and then left the process or let its own harness finish.
+        assert_eq!(verdict("2 2 2/0", 2).code(), 125);
+        assert_eq!(verdict("1 1 1/0", 1).code(), 125);
+        assert_eq!(verdict("2 2 2/0 2/0", 2), Verdict::Passed);
+        assert_eq!(verdict("2 1 5 0/1 5/0 2/0", 2), Verdict::Passed, "what it ran may fail");
+        // It only printed such a line.
+        assert_eq!(verdict("1 0 1/0", 1), Verdict::Passed);
+        assert_eq!(verdict("1 1/0 7/0", 1), Verdict::Passed);
+        // Cargo ran several binaries: one without the test isn't covered by the others.
+        assert_eq!(verdict("1 1/0 1 1/0", 1), Verdict::Passed);
+        for runs in ["1 1/0 0 0/0", "1 1/0 0 0/0 1 1/0", "0 0/0 1 1/0"] {
+            assert_eq!(verdict(runs, 1).code(), 125, "{runs}");
+        }
+    }
+
+    #[test]
+    fn the_harness_gets_flags_and_never_one_more_test() {
+        let read = |args: &str| Extra::read(args.split(' ').map(OsString::from).collect()).map(|extra| (extra.cargo, extra.harness));
+        let strings = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        for (args, cargo, harness) in [
+            ("--features x", &["--features", "x"][..], &[][..]),
+            ("-- --nocapture --test-threads 1", &[], &["--nocapture", "--test-threads", "1"]),
+            ("--release -- --skip tests::a --test-threads=1 -q", &["--release"], &["--skip", "tests::a", "--test-threads=1", "-q"]),
+            // Whatever comes after such a flag is its value.
+            (
+                "-- --skip --exact --exact --skip -- -Z unstable-options",
+                &[],
+                &["--skip", "--exact", "--skip", "--", "-Z", "unstable-options"],
+            ),
+            ("-- --skip", &[], &["--skip"]),
+        ] {
+            assert_eq!(read(args), Ok((strings(cargo), strings(harness))), "{args}");
+        }
+        for args in
+            ["-- tests::a", "-- --nocapture tests::a", "-- --skip b tests::a", "-- --color=never tests::a", "-- -- tests::a", "-- -", "-- "]
+        {
+            assert!(read(args).is_err(), "{args}");
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn one_test_alone_streams_and_gets_one_line() {
             "one-unit: can't tell, no test has that exact name: fixture tests::pass (",
         ),
         (&["test", "fixture", "tests::passes", "--", "--", "--nocapture"], 0, "one-unit: passed: fixture tests::passes ("),
+        (&["test", "fixture", "tests::passes", "--", "--", "--exact"], 0, "one-unit: passed: fixture tests::passes ("),
     ] {
         let out = fixture(args).output().expect("run one-unit");
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1303,6 +1304,38 @@ mod tests {
     fn dies_b() {
         die_second();
     }
+
+    // Runs a harness whose summary is the last one.
+    #[test]
+    fn nested_exit() {
+        let mut nested = std::process::Command::new(std::env::current_exe().unwrap());
+        nested.args(["--exact", "tests::pid_a", "tests::pid_b"]).status().unwrap();
+        std::process::exit(0);
+    }
+
+    // No stdin, and a pipe for stderr.
+    #[test]
+    fn plain_io() {
+        use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+        assert_eq!(std::io::read_to_string(std::io::stdin()).unwrap(), "");
+        let stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned().unwrap());
+        assert!(stderr.metadata().unwrap().file_type().is_fifo());
+    }
+
+    // The process it leaves holds stdout and stderr until the file `done` exists, or for a minute.
+    fn leave_process() {
+        let wait = "for i in $(seq 600); do test -e done && exit; sleep 0.1; done; touch late";
+        std::process::Command::new("sh").args(["-c", wait]).spawn().unwrap();
+    }
+    #[test]
+    fn leaks() {
+        leave_process();
+    }
+    #[test]
+    fn leaks_and_fails() {
+        leave_process();
+        panic!("on purpose");
+    }
 }
 "#;
 
@@ -1398,6 +1431,96 @@ fn a_failure_with_others_is_tried_again_alone() {
     let (code, err) = ws.one_unit(".", &["test", "base", "tests::trips_a", "tests::trips_b"], &env);
     assert_eq!(code, Some(1), "{err}");
     assert!(said(&err)[0].starts_with("base: can't run its tests again: "), "{err}");
+}
+
+#[test]
+fn a_flag_for_the_harness_never_stands_in_for_a_test() {
+    let ws = Ws::with_together("list-flags");
+    let (a, b, nope) = ("tests::pid_a", "tests::pid_b", "tests::nope");
+    let refused = "after the second `--` is neither a flag nor a flag's value";
+    let left_out = "base tests::pid_a: can't tell, a flag after the second `--` left it out";
+    let unnamed = "base: 1 of 2 tests failed there and pass alone; the output doesn't name them";
+    for (args, code, says) in [
+        // Each would run as many tests as were named.
+        (&[a, nope, "--", "--", b][..], 2, refused),
+        (&[nope, "--", "--", "--nocapture", a], 2, refused),
+        (&[a, nope, "--", b], 125, "unexpected argument"),
+        (&[nope, "--", a], 125, "unexpected argument"),
+        (&[a, b, "--", "--", "--exact", "--skip", nope, "--test-threads=1"], 0, "passed: base, 2 tests"),
+        (&[a, b, "--", "--", "--skip", a], 125, left_out),
+        (&[a, "tests::ignored", "--", "--", "--ignored"], 125, left_out),
+        // This one leaves no line that names a test.
+        (&["tests::trips_a", "tests::trips_b", "--", "--", "-q"], 1, unnamed),
+    ] {
+        let (got, err, _) = ws.list(&[&["base"], args].concat(), b"");
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_summary_that_a_test_caused_is_not_the_answer() {
+    let ws = Ws::with_together("list-nested");
+    for names in [&["tests::nested_exit"][..], &["tests::nested_exit", "tests::panics"]] {
+        let args = [&["base"], names, &["--", "--", "--test-threads=1"]].concat();
+        let (code, err, _) = ws.list(&args, b"");
+        assert_eq!(code, Some(125), "{err}");
+        assert!(last(&err).contains("the last summary isn't the test harness's own"), "{err}");
+    }
+    // This one only prints a line like the harness's first.
+    let (code, line) = one_unit(&["test", "fixture::other", "counts_for_itself", "--", "--", "--show-output"]);
+    assert_eq!(code, Some(0), "{line}");
+}
+
+/// What "only fails together with others" says has to be the only difference.
+#[test]
+fn several_tests_run_as_each_would_again_alone() {
+    let ws = Ws::with_together("list-io");
+    let input = ws.root.join("input");
+    fs::write(&input, "something\n").unwrap();
+    let mut cmd = ws.command(".", &["test", "base", "tests::plain_io", "tests::pid_a"], &[]);
+    let stderr = ws.root.join("stderr");
+    cmd.stdin(fs::File::open(input).unwrap()).stderr(fs::File::create(&stderr).unwrap());
+    let code = cmd.output().expect("run one-unit").status.code();
+    let err = fs::read_to_string(stderr).unwrap();
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(said(&err), ["passed: base, 2 tests"], "{err}");
+    assert!(err.contains("Compiling"), "cargo's own output is passed through: {err}");
+}
+
+#[test]
+fn a_list_does_not_wait_for_a_process_that_a_test_left() {
+    let ws = Ws::with_together("list-leak");
+    ws.write("lone/src/lib.rs", "#[test]\nfn works() {}\n");
+    // One test alone is not in it: that one waits, as `cargo test ... | cat` does.
+    for (args, stdin, code) in [
+        (&["base", "tests::leaks", "tests::pid_a"][..], &b""[..], 0),
+        (&["base", "tests::leaks", "tests::leaks_and_fails"], b"", 1),
+        (&["-"], b"base tests::leaks\nbase tests::pid_a\nlone works\n", 0),
+        (&["-"], b"base tests::leaks_and_fails\nbase tests::pid_a\nlone works\n", 1),
+    ] {
+        let (got, err, out) = ws.list(args, stdin);
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+        // All of the harness's output is there, to its last line.
+        assert!(out.contains("\ntest result: ") && out.ends_with("s\n\n"), "{args:?}: {out}");
+        assert!(!out.contains("one-unit-") && !err.contains("one-unit-"), "{args:?}: {out}{err}");
+    }
+    assert!(!ws.dir.join("base/late").exists(), "it waited");
+    fs::write(ws.dir.join("base/done"), "").unwrap();
+}
+
+#[test]
+fn nobody_reading_the_output_does_not_change_the_answer() {
+    let ws = Ws::with_together("list-unread");
+    for (names, code) in
+        [(&["tests::pid_a"][..], 0), (&["tests::fails"], 1), (&["tests::pid_a", "tests::pid_b"], 0), (&["tests::pid_a", "tests::fails"], 1)]
+    {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = ws.command(".", &[&["test", "base"], names].concat(), &[]);
+        let out = cmd.stdout(writer).stderr(Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{names:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 #[test]

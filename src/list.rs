@@ -1,17 +1,14 @@
 //! Runs a list of tests: one process for each unit, several at the same time, and one answer.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::process::Output;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::Context;
-
-use crate::unit::{Tally, Tests, Unit, Verdict};
-use crate::{say, show, stream, test_command};
+use crate::unit::{Extra, Tally, Tests, Unit, Verdict};
+use crate::{output, say, show, stream, test_command};
 
 /// What one unit came to.
 struct Ran {
@@ -24,7 +21,7 @@ struct Ran {
 
 /// One unit's output is passed through as it comes. With several, each unit's is printed whole when it ends, and what they
 /// came to at the end.
-pub(crate) fn run(tests: &Tests, extra: &[OsString], jobs: Option<NonZeroUsize>) -> anyhow::Result<(Verdict, String)> {
+pub(crate) fn run(tests: &Tests, extra: &Extra, jobs: Option<NonZeroUsize>) -> anyhow::Result<(Verdict, String)> {
     let units = Vec::from_iter(tests);
     if let [(unit, names)] = units[..] {
         let ran = run_unit(unit, names, extra, true)?;
@@ -100,14 +97,14 @@ fn memory_for(meminfo: &str) -> Option<usize> {
     Some(free.trim().parse::<usize>().ok()? / (512 * 1024))
 }
 
-fn run_unit(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], live: bool) -> anyhow::Result<Ran> {
-    let mut cmd = test_command(unit, names, extra);
-    let (tally, cargo_ok, output) = if live {
+fn run_unit(unit: &Unit, names: &BTreeSet<String>, extra: &Extra, live: bool) -> anyhow::Result<Ran> {
+    let cmd = test_command(unit, names, extra);
+    let (tally, cargo_ok, output) = if live && names.len() == 1 {
         let (tally, cargo_ok) = stream(cmd)?;
         (tally, cargo_ok, Vec::new())
     } else {
-        let out = cmd.output().context("start cargo")?;
-        (Tally::of(&out.stdout), out.status.success(), vec![out])
+        let out = output(cmd, live)?;
+        (Tally::of(&out.stdout), out.status.success(), if live { Vec::new() } else { vec![out] })
     };
     let mut ran = Ran { verdict: tally.verdict(cargo_ok, names.len()), notes: Vec::new(), output };
     if names.len() > 1 && tally.started() {
@@ -126,19 +123,24 @@ fn run_unit(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], live: boo
 }
 
 /// After a failure: runs each test that isn't known to have passed again, in a process of its own. It is still a failure
-/// when all of them pass there. Only the output of one that fails again is shown.
-fn alone(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], tally: &Tally, ran: &mut Ran) -> anyhow::Result<()> {
-    let (mut again, mut lost) = (0, 0);
+/// when all of them pass there. Only the output of one that fails again is shown. It runs as it did with the others, so
+/// that they are the only difference.
+fn alone(unit: &Unit, names: &BTreeSet<String>, extra: &Extra, tally: &Tally, ran: &mut Ran) -> anyhow::Result<()> {
+    let (mut again, mut told, mut lost) = (0, 0, 0);
     for name in names.iter().filter(|name| tally.end(name) != Some("ok")) {
         again += 1;
-        let out = test_command(unit, &BTreeSet::from([name.clone()]), extra).output().context("start cargo")?;
+        let out = output(test_command(unit, &BTreeSet::from([name.clone()]), extra), false)?;
         let says = match Tally::of(&out.stdout).verdict(out.status.success(), 1) {
-            Verdict::Passed if tally.end(name) == Some("FAILED") => "only fails together with others".into(),
+            Verdict::Passed if tally.end(name) == Some("FAILED") => {
+                told += 1;
+                "only fails together with others".into()
+            }
             Verdict::Passed => {
                 lost += 1;
                 continue;
             }
             Verdict::Failed => {
+                told += 1;
                 ran.output.push(out);
                 "fails alone too".into()
             }
@@ -146,18 +148,27 @@ fn alone(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], tally: &Tall
         };
         ran.notes.push(format!("{unit} {name}: {says}"));
     }
-    let died = if tally.finished() { "" } else { "the process died; " };
-    if lost > 0 {
-        ran.notes.push(format!("{unit}: {died}{lost} of {} tests had no result there and pass alone", names.len()));
-    } else if again == 0 {
+    let of = names.len();
+    if let Some(failed) = tally.failed() {
+        // They had a result, but a flag such as `-q` left no line that names the test.
+        let failed = failed.saturating_sub(told);
+        if lost > 0 && failed > 0 {
+            ran.notes.push(format!("{unit}: {failed} of {of} tests failed there and pass alone; the output doesn't name them"));
+        }
+    } else if lost > 0 {
+        ran.notes.push(format!("{unit}: the process died; {lost} of {of} tests had no result there and pass alone"));
+    }
+    if again == 0 || (tally.failed() == Some(0) && ran.notes.is_empty()) {
         ran.notes.push(format!("{unit}: every test passed, and then the process failed"));
     }
     Ok(())
 }
 
 /// Names the tests that the harness doesn't have or ignored.
-fn not_run(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], tally: &Tally) -> anyhow::Result<Vec<String>> {
-    let list = test_command(unit, names, extra).arg("--list").output().context("start cargo")?;
+fn not_run(unit: &Unit, names: &BTreeSet<String>, extra: &Extra, tally: &Tally) -> anyhow::Result<Vec<String>> {
+    // Without the user's flags: one such as `--ignored` would leave out a test that is there.
+    let all = Extra { cargo: extra.cargo.clone(), harness: vec!["--list".into()] };
+    let list = output(test_command(unit, names, &all), false)?;
     if !list.status.success() {
         return Ok(vec![format!("{unit}: can't list its tests")]);
     }
@@ -168,6 +179,8 @@ fn not_run(unit: &Unit, names: &BTreeSet<String>, extra: &[OsString], tally: &Ta
             Some(Verdict::NoTest)
         } else if tally.end(name).is_some_and(|end| end.starts_with("ignored")) {
             Some(Verdict::Unknown("the test is ignored"))
+        } else if tally.end(name).is_none() && tally.tells_ends() && !extra.harness.is_empty() {
+            Some(Verdict::Unknown("a flag after the second `--` left it out"))
         } else {
             None
         }
