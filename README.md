@@ -11,8 +11,12 @@ one-unit: passed: app::e2e serves_http (0.41 s)
 ## Install
 
 ```bash
-cargo install --locked --git https://github.com/kaeawc/one-unit
+cargo binstall --git https://github.com/kaeawc/one-unit one-unit    # a prebuilt binary
+cargo install --locked --git https://github.com/kaeawc/one-unit     # or build it
 ```
+
+Each [release](https://github.com/kaeawc/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
+`.sha256` for Linux (x86_64 and arm64, static) and macOS (arm64).
 
 ## Use
 
