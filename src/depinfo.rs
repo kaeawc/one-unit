@@ -12,8 +12,9 @@ pub(crate) struct Artifact {
     pub(crate) package: String,
     pub(crate) features: Vec<String>,
     pub(crate) files: Vec<PathBuf>,
-    /// `cargo test` doesn't build these.
-    pub(crate) bench: bool,
+    /// An example, bench or binary with no tests of its own. `cargo test` doesn't build it, or only names a copy with no
+    /// dep-info.
+    pub(crate) no_tests: bool,
 }
 
 /// Reads one of cargo's JSON messages. A package from a registry has no files of ours.
@@ -24,7 +25,7 @@ pub(crate) fn artifact(message: &Value) -> Option<Artifact> {
         package: package.to_owned(),
         features: texts("features")?.map(str::to_owned).collect(),
         files: texts("filenames")?.map(PathBuf::from).collect(),
-        bench: message["target"]["kind"][0] == "bench",
+        no_tests: message["target"]["test"] == false && ["example", "bench", "bin"].iter().any(|k| message["target"]["kind"][0] == *k),
     })
 }
 
@@ -77,15 +78,21 @@ mod tests {
 
     #[test]
     fn only_artifacts_of_packages_by_path_count() {
-        let read = |reason: &str, id: &str| {
-            let rest = r#""target":{"kind":["bench"]},"features":["pg"],"filenames":["/t/libapp-1f.rmeta"]"#;
-            artifact(&serde_json::from_str(&format!(r#"{{"reason":"{reason}","package_id":"{id}",{rest}}}"#)).unwrap())
+        let read_kind = |reason: &str, id: &str, kind: &str, test: bool| {
+            let target = format!(r#""target":{{"kind":["{kind}"],"test":{test}}}"#);
+            let rest = r#""features":["pg"],"filenames":["/t/libapp-1f.rmeta"]"#;
+            artifact(&serde_json::from_str(&format!(r#"{{"reason":"{reason}","package_id":"{id}",{target},{rest}}}"#)).unwrap())
         };
+        let read = |reason: &str, id: &str| read_kind(reason, id, "bench", false);
         // The second is as cargo wrote it before 1.77.
         for id in ["path+file:///w/app#0.0.0", "app 0.0.0 (path+file:///w/app)"] {
             let files = vec!["/t/libapp-1f.rmeta".into()];
-            let expected = Artifact { package: id.into(), features: vec!["pg".into()], files, bench: true };
+            let expected = Artifact { package: id.into(), features: vec!["pg".into()], files, no_tests: true };
             assert_eq!(read("compiler-artifact", id), Some(expected));
+        }
+        for (kind, test, no_tests) in [("example", false, true), ("bin", false, true), ("bin", true, false), ("lib", false, false)] {
+            let artifact = read_kind("compiler-artifact", "path+file:///w/app#0.0.0", kind, test).unwrap();
+            assert_eq!(artifact.no_tests, no_tests, "{kind} {test}");
         }
         assert_eq!(read("compiler-artifact", "registry+https://example.com/index#app@0.0.0"), None);
         assert_eq!(read("build-script-executed", "path+file:///w/app#0.0.0"), None);

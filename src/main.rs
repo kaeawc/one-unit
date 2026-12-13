@@ -229,7 +229,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
             let (status, built) = compile(no_run)?;
             if status.success() {
-                let same = |a: &&Artifact| built.iter().all(|b| a.bench || a.package != b.package || a.features == b.features);
+                let same = |a: &&Artifact| built.iter().all(|b| a.no_tests || a.package != b.package || a.features == b.features);
                 untested = repo::unread(&root, &plan.sources, &linted.iter().filter(same).chain(&built).collect::<Vec<_>>());
                 cmd.status().context("start cargo")?
             } else {

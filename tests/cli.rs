@@ -736,6 +736,7 @@ fn affected_wont_pass_a_changed_file_only_a_dependent_turns_on() {
     ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    42\n}\n");
     ws.write("base/src/pg.rs", "");
     ws.write("base/benches/speed.rs", "fn main() {}\n");
+    ws.write("base/examples/my-ex.rs", "fn main() {}\n");
     ws.write(
         "app/Cargo.toml",
         "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n\
@@ -752,10 +753,11 @@ fn affected_wont_pass_a_changed_file_only_a_dependent_turns_on() {
     let (code, err) = ws.affected(&["main", "--all-features"]);
     assert_eq!(code, Some(1), "{err}");
 
-    // What the tests do compile passes, and so does a bench, which they never build.
+    // What the tests do compile passes, and so do targets without tests.
     ws.reset();
     ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    43\n}\n");
     ws.write("base/benches/speed.rs", "fn main() {}\n// x\n");
+    ws.write("base/examples/my-ex.rs", "fn main() {}\n// x\n");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
 

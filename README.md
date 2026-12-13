@@ -76,8 +76,8 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 - a `.rs` file of a checked crate that nothing compiled: its `mod` is behind a `cfg` for another platform or a
   feature that is off, it is in a target whose `required-features` are off, or no `mod` names it. The files rustc
   read are in the dep-info it writes for every target clippy checks. One that clippy compiled only because a
-  dependent turns a feature on, and the tests didn't, is named too. `--ignore` applies, for a file that only a test reads, such
-  as `tests/ui/*.rs`. A deleted file has nothing left to compile, and is not one of these.
+  dependent turns a feature on, and the tests didn't, is named too. `--ignore` applies, for a file that only a test
+  reads, such as `tests/ui/*.rs`. A deleted file has nothing left to compile, and is not one of these.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
@@ -136,8 +136,8 @@ git bisect run one-unit test rb::e2e serves_http
   sees, under `#[cfg(not(clippy))]`, isn't checked.
 - Whether something compiled a changed source file is asked per file. Code in it that a `cfg` turns off isn't
   noticed, not even all of it (`#![cfg(windows)]` or `#![cfg(feature = "x")]` at its top). Nor is a file that is
-  only read as text (`include_str!`), or a source file not named `.rs`. A file that only the tests compile, under
-  `#[cfg(not(clippy))]`, is named although they ran.
+  only read as text (`include_str!`), or a source file not named `.rs`. A file that only the tests compile is named
+  although they ran: under `#[cfg(not(clippy))]`, or under `#[cfg(not(feature = "x"))]` when a dependent turns `x` on.
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
   So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
   there while a feature is off. Nor does it look for crates that only share a dependency with the change: when the
