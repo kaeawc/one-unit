@@ -14,7 +14,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{BufRead, BufReader, PipeReader, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -336,19 +336,30 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
 /// says on stderr, and on stdout what a macro printed.
 fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
     let mut child = cmd.stdout(Stdio::piped()).spawn().context("start cargo")?;
-    let mut artifacts = Vec::new();
-    for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
-        let mut line = line?;
-        match serde_json::from_slice::<serde_json::Value>(&line) {
-            Ok(message) if message["reason"].is_string() => artifacts.extend(depinfo::artifact(&message)),
-            _ => {
-                line.push(b'\n');
-                // Nobody reading it doesn't change the answer, and cargo still has to finish.
-                drop(std::io::stdout().write_all(&line));
+    let read = |child: &mut Child| -> anyhow::Result<Vec<Artifact>> {
+        let mut artifacts = Vec::new();
+        for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
+            let mut line = line?;
+            match serde_json::from_slice::<serde_json::Value>(&line) {
+                Ok(message) if message["reason"].is_string() => artifacts.extend(depinfo::artifact(&message)),
+                _ => {
+                    line.push(b'\n');
+                    // Nobody reading it doesn't change the answer, and cargo still has to finish.
+                    drop(std::io::stdout().write_all(&line));
+                }
             }
         }
+        Ok(artifacts)
+    };
+    match read(&mut child) {
+        Ok(artifacts) => Ok((child.wait()?, artifacts)),
+        Err(e) => {
+            // Not left running after we are gone.
+            drop(child.kill());
+            drop(child.wait());
+            Err(e)
+        }
     }
-    Ok((child.wait()?, artifacts))
 }
 
 /// Clippy for these crates, or their tests.

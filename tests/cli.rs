@@ -311,6 +311,12 @@ fn affected_fails_on_the_step_that_failed() {
     assert_eq!(code, Some(1), "a changed crate that doesn't build: {err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 
+    // Both fail: clippy is named, as it runs first.
+    ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}\n\n#[test]\nfn breaks() {\n    panic!()\n}"));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
+
     // Its own tests pass; what uses it doesn't build.
     ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}"));
     let (code, err) = ws.affected(&["main"]);
