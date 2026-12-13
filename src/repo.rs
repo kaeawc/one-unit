@@ -1,0 +1,104 @@
+//! The git and cargo facts `affected` starts from. Reads, never writes, except what cargo itself writes.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::Context;
+
+use crate::affected::{Dep, Node};
+use crate::cargo;
+
+/// Runs git in `dir` and returns its output, or what it said on failure.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).output().context("start git")?;
+    anyhow::ensure!(out.status.success(), "`git {}` said: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    String::from_utf8(out.stdout).context("can't tell, git printed a path that isn't UTF-8")
+}
+
+/// Every path that differs from the merge base of `base` and `HEAD`, in the working tree or not
+/// tracked yet, joined to `top` and sorted. A deleted file has no real path to canonicalize.
+pub(crate) fn changed_files(top: &Path, base: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let commit = format!("{base}^{{commit}}");
+    let sha =
+        git(top, &["rev-parse", "--verify", "--end-of-options", &commit]).with_context(|| format!("can't tell, no such base: {base}"))?;
+    let merge_base = git(top, &["merge-base", sha.trim(), "HEAD"]).with_context(|| format!("can't tell, no merge base with {base}"))?;
+    let tracked = git(
+        top,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--no-relative",
+            "--no-ext-diff",
+            merge_base.trim(),
+            "--",
+        ],
+    )?;
+    let untracked = git(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut files: Vec<PathBuf> = tracked.split('\0').chain(untracked.split('\0')).filter(|p| !p.is_empty()).map(|p| top.join(p)).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// The directories from `top` down to a changed path that hold a `Cargo.toml`, or did until this change.
+pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
+    let above: BTreeSet<&Path> = changed.iter().flat_map(|p| p.ancestors().take_while(|a| a.starts_with(top))).collect();
+    let has_one = |dir: &Path| {
+        let manifest = dir.join("Cargo.toml");
+        manifest.is_file() || changed.binary_search(&manifest).is_ok()
+    };
+    above.into_iter().filter(|dir| has_one(dir)).map(Path::to_owned).collect()
+}
+
+/// The workspace root and cargo's resolved graph for this platform: every package, with what it uses.
+pub(crate) fn workspace() -> anyhow::Result<(PathBuf, Vec<Node>)> {
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").stdin(Stdio::null()).output();
+    let rustc = rustc.context("start rustc")?;
+    let version = String::from_utf8_lossy(&rustc.stdout);
+    let host = version.lines().find_map(|l| l.strip_prefix("host: ")).context("can't tell, rustc didn't name its host")?;
+
+    // Resolving can write `Cargo.lock`, so this runs before the changed files are listed.
+    let out = cargo()
+        .args(["metadata", "--format-version", "1", "--filter-platform", host])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("start cargo")?;
+    anyhow::ensure!(out.status.success(), "can't tell, the workspace doesn't load");
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")?;
+    let lacks = || "can't tell, cargo metadata lacks a field";
+    let text = |v: &serde_json::Value, key: &str| v[key].as_str().map(str::to_owned).with_context(lacks);
+
+    let root = PathBuf::from(text(&meta, "workspace_root")?);
+    let root = root.canonicalize().with_context(|| format!("can't tell, no such directory: {}", root.display()))?;
+    let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
+    let mut nodes = Vec::new();
+    let mut index = HashMap::new();
+    for package in meta["packages"].as_array().with_context(lacks)? {
+        let id = text(package, "id")?;
+        // Only a package by path has files of ours.
+        let dir = if package["source"].is_null() {
+            let manifest = PathBuf::from(text(package, "manifest_path")?);
+            let dir = manifest.parent().with_context(lacks)?;
+            Some(dir.canonicalize().with_context(|| format!("can't tell, no such directory: {}", dir.display()))?)
+        } else {
+            None
+        };
+        index.insert(id.clone(), nodes.len());
+        nodes.push(Node { name: text(package, "name")?, dir, member: members.contains(&id.as_str()), deps: Vec::new() });
+    }
+    for node in meta["resolve"]["nodes"].as_array().with_context(|| "can't tell, cargo metadata has no resolved graph")? {
+        let Some(&from) = node["id"].as_str().and_then(|id| index.get(id)) else { continue };
+        for dep in node["deps"].as_array().into_iter().flatten() {
+            let Some(&to) = dep["pkg"].as_str().and_then(|id| index.get(id)) else { continue };
+            let kinds = dep["dep_kinds"].as_array().map_or(&[][..], Vec::as_slice);
+            let dev = !kinds.is_empty() && kinds.iter().all(|k| k["kind"].as_str() == Some("dev"));
+            nodes[from].deps.push(Dep { to, dev });
+        }
+    }
+    Ok((root, nodes))
+}

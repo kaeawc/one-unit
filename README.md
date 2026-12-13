@@ -24,9 +24,51 @@ one-unit clippy rb-core                                 # every target, warnings
 one-unit doc rb-core                                    # broken links fail
 one-unit feature rb-db postgres                         # one feature, no default features
 one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
+one-unit affected origin/main                           # what a change touched, and nothing else
 ```
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
+
+## Affected
+
+```console
+$ one-unit affected origin/main
+one-unit: passed: affected origin/main: clippy and test core; check app (0.80 s)
+```
+
+The change is every file that differs between the merge base of the base and `HEAD`, and the working tree:
+staged, unstaged and untracked (not ignored) files, and a rename counts as both paths. Each file belongs to
+the package whose directory is the deepest one containing it; a path git reports as a whole directory (a
+submodule, an embedded repository) touches every package below it. Then, stopping at the first step that
+fails:
+
+1. `cargo clippy --all-targets -p <changed>... -- -D warnings`
+2. `cargo test --no-fail-fast -p <changed>...`
+3. `cargo check --all-targets -p <dependents>...`, skipped when there are none
+
+Dependents are the members that use a changed crate in cargo's resolved graph for this platform, transitively,
+through `[patch]` and path crates outside the workspace as well. A dev-dependency edge adds its crate but goes
+no further: a crate's tests don't reach its users.
+
+A changed file that no step covers is never a pass. If the steps pass and one of these changed, the answer is
+125, naming the files, relative to the git top level:
+
+- a file in no crate, such as a root `README.md`, `scripts/` or `docs/`. `--ignore <path>` (repeatable; a file,
+  or everything under a directory, from the git top level) is your word that it can't affect any crate. It
+  never applies to a checked crate's files, a path crate outside the workspace or a workspace-wide file.
+- a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
+- a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
+  dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
+  `--ignore` applies, for when the member's tests cover it.
+- a workspace-wide file, when some member was not among the changed crates. These are the root `Cargo.toml` and
+  `Cargo.lock`, and `rust-toolchain`, `rust-toolchain.toml`, `clippy.toml`, `.clippy.toml` and anything under
+  `.cargo/` anywhere in the repository: they can break any crate, and checking them all would make the work grow
+  with the repository. One inside exactly one member's directory (no other crate at or below it) is that
+  member's own. In a repository of one crate there is no other member, so it passes.
+
+`Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
+
+It is a fast check before CI, not a replacement for it.
 
 ## Exit codes
 
@@ -36,6 +78,11 @@ Tests are named the way nextest prints them, so you can paste from a CI log.
 | 1 | It ran and failed |
 | 2 | Bad usage |
 | 125 | Can't tell: no such test or crate, the test is ignored, or it didn't build |
+
+`affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
+(including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
+signal or clippy not installed after a step failed, and a changed file that no step covers (see above). A step
+that fails, including a changed crate that doesn't build, is 1.
 
 `cargo test` exits 0 when a name matches nothing. `one-unit` doesn't. 125 is what `git bisect run` reads as
 "skip this commit", so this finds the commit that broke a test:
@@ -49,6 +96,16 @@ git bisect run one-unit test rb::e2e serves_http
 
 - It runs cargo, so it is as fast as cargo's build cache lets it be.
 - Only tests using Rust's standard harness.
+- `affected` uses default features and this platform, and takes no cargo arguments: a feature one crate has and
+  a dependent lacks would read as a failure. It needs `git` on `PATH`.
+- `affected` type-checks dependents; their tests don't run.
+- `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
+  `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
+  Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
+  can hide a crate or a file that nothing checked.
+- `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
+  a member that a changed crate uses fails too, as it does in `cargo clippy -p`.
+- Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
 
 ## License
 
