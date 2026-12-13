@@ -47,7 +47,3 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
-
-## Next
-
-1. Call rustc directly when cargo's own planning is what takes the time (thousands of crates).

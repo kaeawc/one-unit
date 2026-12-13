@@ -76,8 +76,9 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 - a `.rs` file of a checked crate that nothing compiled: its `mod` is behind a `cfg` for another platform or a
   feature that is off, it is in a target whose `required-features` are off, or no `mod` names it. The files rustc
   read are in the dep-info it writes for every target clippy checks. One that clippy compiled only because a
-  dependent turns a feature on, and the tests didn't, is named too. `--ignore` applies, for a file that only a test
-  reads, such as `tests/ui/*.rs`. A deleted file has nothing left to compile, and is not one of these.
+  dependent turns a feature on, and the tests didn't, is named too, unless its target has no tests of its own (most
+  examples and benches). `--ignore` applies, for a file that only a test reads, such as `tests/ui/*.rs`. A deleted
+  file has nothing left to compile, and is not one of these.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
