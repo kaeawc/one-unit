@@ -4,6 +4,9 @@ name: Release
 # create the GitHub release, publish to crates.io. Any other push stops after `plan`. A pull
 # request that touches this file, and a manual run, build everything and publish nothing.
 #
+# Nothing is published unless CI passes at this commit. It runs here, because main's own CI run can
+# be replaced by a newer push's. A fix for a failed release has to touch one of the paths below.
+#
 # crates.io uses trusted publishing: no stored token. Trusted publishing can't create a crate, so
 # the first version is published by hand; until then the crates-io job only warns.
 on:
@@ -61,6 +64,15 @@ jobs:
             echo "release=$release"
           } >>"$GITHUB_OUTPUT"
 
+  # Not named `ci`: skipped, it would pass for the required check of that name.
+  checks:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
   build:
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -117,7 +129,7 @@ jobs:
       - run: cargo package --locked
 
   release:
-    needs: [plan, build, package]
+    needs: [plan, checks, build, package]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
