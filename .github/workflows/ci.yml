@@ -87,8 +87,8 @@ jobs:
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           scripts/install-tool.sh lock-rules b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422 \
             https://github.com/kaeawc/lock-rules/releases/download/v0.2.0/lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          scripts/install-tool.sh repo-rules cf469fffc72684b8aa6a3ca72d3f70dc8d41b7185728eca209ae59da483d9716 \
-            https://github.com/kaeawc/repo-rules/releases/download/v0.1.0/repo-rules-x86_64-unknown-linux-musl-v0.1.0.tar.gz
+          scripts/install-tool.sh repo-rules 135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68 \
+            https://github.com/kaeawc/repo-rules/releases/download/v0.3.0/repo-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
       - run: cargo deny --locked check
       - run: cargo shear
       # cargo-deny judges duplicates and sources; this adds a checksum that changed under one version.
