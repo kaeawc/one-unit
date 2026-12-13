@@ -157,7 +157,7 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
     anyhow::ensure!(!changed.is_empty(), "can't tell, nothing changed since the merge base of {base}");
 
     let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
-    let plan = affected::plan(&root, &nodes, &changed, &ignore);
+    let plan = affected::plan(&root, &nodes, &changed, &repo::manifest_dirs(&top, &changed), &ignore);
     let shown =
         |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
     if !plan.outside.is_empty() {
@@ -183,13 +183,15 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
         };
         cmd.args(crates.iter().flat_map(|name| ["-p", name]));
         if verb == "clippy" {
-            // Only the named crates: an old warning in one they use isn't this change's.
-            cmd.args(["--", "--no-deps", "-D", "warnings"]);
+            // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
+            cmd.args(["--", "-D", "warnings"]);
         }
         let status = cmd.status().context("start cargo")?;
         if !status.success() {
             // Cargo that never got to compile is not a crate that failed.
-            anyhow::ensure!(status.code().is_some(), "can't tell, cargo was killed ({verb})");
+            // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
+            let killed = status.code().is_none() || (verb == "clippy" && status.code() == Some(255));
+            anyhow::ensure!(!killed, "can't tell, cargo was killed ({verb})");
             if verb == "clippy" {
                 let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");

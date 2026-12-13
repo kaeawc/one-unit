@@ -452,20 +452,37 @@ fn affected_marks_every_member_in_a_reported_directory() {
 }
 
 #[test]
-fn affected_lints_the_changed_crates_and_not_what_they_use() {
-    let ws = Ws::new("no-deps");
-    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    return 42;\n}\n");
-    ws.commit("old warning");
+fn affected_lints_a_crate_that_was_built_before_without_being_named() {
+    let ws = Ws::new("cached-lint");
+    // Only its tests use `spare`, so only the plain library warns.
+    ws.write(
+        "base/src/lib.rs",
+        "pub fn answer() -> u32 {\n    42\n}\n\nfn spare() -> u32 {\n    1\n}\n\n#[test]\nfn uses() {\n    assert_eq!(spare(), 1);\n}\n",
+    );
+    ws.git(&["checkout", "--quiet", "-b", "feature"]);
+    ws.commit("a warning");
     ws.write("app/src/lib.rs", "pub fn run() -> u32 {\n    base::answer() + 1\n}\n");
-    let (code, err) = ws.affected(&["main"]);
-    assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test app ("), "{err}");
-
-    // Its own warning still fails.
-    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    return 43;\n}\n");
+    ws.affected(&["HEAD"]);
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base ("), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_crate_cargo_did_not_load() {
+    let ws = Ws::new("unloaded");
+    ws.write("lone/fuzz/Cargo.toml", "[package]\nname = \"fuzz\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n");
+    ws.write("lone/fuzz/src/lib.rs", "");
+    ws.commit("fuzz");
+    ws.write("lone/fuzz/src/lib.rs", "pub fn f( {");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/fuzz/src/lib.rs") && last(&err).contains("clippy and test lone"), "{err}");
+    assert_eq!(ws.affected(&["main", "--ignore", "lone/fuzz"]).0, Some(0));
+
+    // A deleted one was a crate too.
+    fs::remove_dir_all(ws.dir.join("lone/fuzz")).unwrap();
+    assert_eq!(ws.affected(&["main"]).0, Some(125));
 }
 
 #[test]
@@ -474,7 +491,7 @@ fn affected_cant_tell_when_cargo_did_not_get_to_answer() {
     let fake = ws.root.join("cargo");
     fs::write(
         &fake,
-        "#!/bin/sh\ncase \"$FAKE:$1\" in\n  missing:clippy) echo \"error: 'cargo-clippy' is not installed\" >&2; exit 1;;\n  killed:test) kill -9 $$;;\nesac\nexec \"$REAL_CARGO\" \"$@\"\n",
+        "#!/bin/sh\ncase \"$FAKE:$1\" in\n  missing:clippy) echo \"error: 'cargo-clippy' is not installed\" >&2; exit 1;;\n  killed:test) kill -9 $$;;\n  inner-killed:clippy) exit 255;;\nesac\nexec \"$REAL_CARGO\" \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -482,7 +499,7 @@ fn affected_cant_tell_when_cargo_did_not_get_to_answer() {
     let fake = fake.to_str().unwrap();
     ws.write("lone/src/lib.rs", "// x\n");
 
-    for (mode, says) in [("missing", "clippy"), ("killed", "cargo")] {
+    for (mode, says) in [("missing", "clippy isn't installed"), ("killed", "killed (test)"), ("inner-killed", "killed (clippy)")] {
         let (code, err) = ws.affected_with(".", &["main"], &[("CARGO", fake), ("REAL_CARGO", &real), ("FAKE", mode)]);
         assert_eq!(code, Some(125), "{mode}: {err}");
         assert!(last(&err).contains(says), "{mode}: {err}");

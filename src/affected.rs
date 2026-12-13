@@ -31,6 +31,8 @@ pub(crate) struct Plan {
     pub(crate) workspace_wide: Vec<PathBuf>,
     /// Changed paths in a path crate that is not a member: nothing runs its tests.
     pub(crate) path_crates: Vec<PathBuf>,
+    /// Changed paths in a crate cargo didn't load (excluded, or a dependency that is off), and not ignored.
+    pub(crate) unloaded: Vec<PathBuf>,
     /// Files in no crate, and not ignored.
     pub(crate) outside: Vec<PathBuf>,
     pub(crate) members: usize,
@@ -39,7 +41,7 @@ pub(crate) struct Plan {
 impl Plan {
     /// What a passing run still doesn't vouch for.
     pub(crate) fn unchecked(&self) -> Vec<&Path> {
-        let mut files: BTreeSet<&Path> = self.path_crates.iter().chain(&self.outside).map(PathBuf::as_path).collect();
+        let mut files: BTreeSet<&Path> = self.path_crates.iter().chain(&self.unloaded).chain(&self.outside).map(PathBuf::as_path).collect();
         // Checking every member would make the work grow with the repository.
         if self.members > self.changed.len() {
             files.extend(self.workspace_wide.iter().map(PathBuf::as_path));
@@ -53,9 +55,11 @@ const CONFIG: [&str; 4] = ["rust-toolchain", "rust-toolchain.toml", "clippy.toml
 
 /// `root`, and every path in `changed` and `ignore`, is absolute and canonical on its directories.
 /// A path that is a directory (a submodule, an embedded repository) touches every package below it.
-pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], ignore: &[PathBuf]) -> Plan {
+/// `manifests` are the directories above a changed path that hold a `Cargo.toml`.
+pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], manifests: &[PathBuf], ignore: &[PathBuf]) -> Plan {
     let mut touched = BTreeSet::new();
     let (mut wide, mut path_crates, mut outside) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut unloaded = BTreeSet::new();
     for path in changed {
         // A root package owns these too: in a repository of one crate, that is every crate.
         let is_wide = config_dir(root, path).is_some_and(|dir| !in_one_member(nodes, &dir));
@@ -63,14 +67,22 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], ignore: &[P
             wide.insert(path.clone());
         }
         let mut hit: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dir.as_ref().is_some_and(|d| d.starts_with(path))).collect();
-        hit.extend(owner(nodes, path));
+        let ignored = ignore.iter().any(|i| path.starts_with(i));
+        if let Some(o) = owner(nodes, path) {
+            hit.push(o);
+            // The owner's tests may use such a crate, as a fixture, but no step compiles it.
+            let inner = |m: &PathBuf| path.starts_with(m) && nodes[o].dir.as_ref().is_some_and(|d| m != d && m.starts_with(d));
+            if !ignored && manifests.iter().any(inner) {
+                unloaded.insert(path.clone());
+            }
+        }
         for &i in &hit {
             touched.insert(i);
             if !nodes[i].member {
                 path_crates.insert(path.clone());
             }
         }
-        if hit.is_empty() && !is_wide && !ignore.iter().any(|i| path.starts_with(i)) {
+        if hit.is_empty() && !is_wide && !ignored {
             outside.insert(path.clone());
         }
     }
@@ -102,6 +114,7 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], ignore: &[P
         dependents: names(dependents),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
+        unloaded: unloaded.into_iter().collect(),
         outside: outside.into_iter().collect(),
         members: nodes.iter().filter(|n| n.member).count(),
     }
@@ -165,7 +178,11 @@ mod tests {
 
     fn plan_ignoring(nodes: &[Node], files: &[&str], ignore: &[&str]) -> Plan {
         let abs = |f: &&str| Path::new("/w").join(f);
-        plan(Path::new("/w"), nodes, &files.iter().map(abs).collect::<Vec<_>>(), &ignore.iter().map(abs).collect::<Vec<_>>())
+        let all = |paths: &[&str]| paths.iter().map(abs).collect::<Vec<_>>();
+        // Every package by path has a manifest, and so does `fuzz`, which is no node.
+        let mut manifests: Vec<PathBuf> = nodes.iter().filter_map(|n| n.dir.clone()).collect();
+        manifests.push(Path::new("/w/fuzz").into());
+        plan(Path::new("/w"), nodes, &all(files), &manifests, &all(ignore))
     }
 
     fn names(plan: &Plan) -> (Vec<&str>, Vec<&str>) {
@@ -253,6 +270,15 @@ mod tests {
         // Not ignorable.
         let p = plan_ignoring(&nodes, &["vendor/mid/src/lib.rs"], &["vendor"]);
         assert_eq!(p.unchecked().len(), 1);
+    }
+
+    #[test]
+    fn a_crate_cargo_did_not_load_is_unchecked_until_ignored() {
+        let nodes = graph(&[("root", Some(""), true, &[]), ("a", Some("a"), true, &[])]);
+        let p = plan_of(&nodes, &["fuzz/src/lib.rs", "src/lib.rs", "a/x"]);
+        assert_eq!(names(&p).0, ["a", "root"], "the crate around it may test with it");
+        assert_eq!(p.unchecked(), [Path::new("/w/fuzz/src/lib.rs")]);
+        assert_eq!(plan_ignoring(&nodes, &["fuzz/src/lib.rs"], &["fuzz"]).unchecked().len(), 0);
     }
 
     #[test]

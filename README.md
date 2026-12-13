@@ -42,7 +42,7 @@ the package whose directory is the deepest one containing it; a path git reports
 submodule, an embedded repository) touches every package below it. Then, stopping at the first step that
 fails:
 
-1. `cargo clippy --all-targets -p <changed>... -- --no-deps -D warnings`
+1. `cargo clippy --all-targets -p <changed>... -- -D warnings`
 2. `cargo test --no-fail-fast -p <changed>...`
 3. `cargo check --all-targets -p <dependents>...`, skipped when there are none
 
@@ -55,8 +55,10 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 
 - a file in no crate, such as a root `README.md`, `scripts/` or `docs/`. `--ignore <path>` (repeatable; a file,
   or everything under a directory, from the git top level) is your word that it can't affect any crate. It
-  applies to nothing else.
+  applies to no file of a checked crate.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
+- a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
+  dependency that is off. The member is checked. `--ignore` applies, for when the member's tests cover it.
 - a workspace-wide file, when some member was not among the changed crates. These are the root `Cargo.toml` and
   `Cargo.lock`, and `rust-toolchain`, `rust-toolchain.toml`, `clippy.toml`, `.clippy.toml` and anything under
   `.cargo/` anywhere in the repository: they can break any crate, and checking them all would make the work grow
@@ -98,7 +100,10 @@ git bisect run one-unit test rb::e2e serves_http
 - `affected` type-checks dependents; their tests don't run.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
-  Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
+  In a submodule with a member in it, a changed file outside that member isn't named.
+- `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
+  a member that a changed crate uses fails too, as it does in `cargo clippy -p`.
+- Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
 
 ## License
 

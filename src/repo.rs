@@ -1,6 +1,6 @@
 //! The git and cargo facts `affected` starts from. Reads, never writes, except what cargo itself writes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,7 +17,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Every path that differs from the merge base of `base` and `HEAD`, in the working tree or not
-/// tracked yet, joined to `top`. A deleted file has no real path to canonicalize.
+/// tracked yet, joined to `top` and sorted. A deleted file has no real path to canonicalize.
 pub(crate) fn changed_files(top: &Path, base: &str) -> anyhow::Result<Vec<PathBuf>> {
     let commit = format!("{base}^{{commit}}");
     let sha =
@@ -42,6 +42,16 @@ pub(crate) fn changed_files(top: &Path, base: &str) -> anyhow::Result<Vec<PathBu
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+/// The directories from `top` down to a changed path that hold a `Cargo.toml`, or did until this change.
+pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
+    let above: BTreeSet<&Path> = changed.iter().flat_map(|p| p.ancestors().take_while(|a| a.starts_with(top))).collect();
+    let has_one = |dir: &Path| {
+        let manifest = dir.join("Cargo.toml");
+        manifest.is_file() || changed.binary_search(&manifest).is_ok()
+    };
+    above.into_iter().filter(|dir| has_one(dir)).map(Path::to_owned).collect()
 }
 
 /// The workspace root and cargo's resolved graph for this platform: every package, with what it uses.
