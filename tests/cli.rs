@@ -1173,7 +1173,7 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
         if let Some(together) = lines.get_mut(2..4) {
             together.sort_unstable();
         }
-        lines.iter().map(|line| format!("{line}\n")).collect::<String>()
+        lines.join("\n") + "\n"
     };
     ws.write("third/src/lib.rs", "// x\n");
     assert_eq!(run(), "metadata\ntest\nclippy\ntest\n");
