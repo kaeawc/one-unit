@@ -11,8 +11,16 @@ one-unit: passed: app::e2e serves_http (0.41 s)
 ## Install
 
 ```bash
-cargo binstall --git https://github.com/kaeawc/one-unit one-unit    # a prebuilt binary
-cargo install --locked --git https://github.com/kaeawc/one-unit     # or build it
+cargo binstall one-unit            # a prebuilt binary
+cargo install --locked one-unit    # or build it
+```
+
+In GitHub Actions, with the version pinned:
+
+```yaml
+- uses: taiki-e/install-action@v2
+  with:
+    tool: one-unit@0.1.0
 ```
 
 Each [release](https://github.com/kaeawc/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
