@@ -179,7 +179,7 @@ fn affected_runs_the_changed_crates_and_their_dependents() {
     ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n");
     let (code, err) = ws.affected_in("base/src", &main);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; check app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
 
     // Staged, and a crate nobody uses: nothing to check after its tests.
     ws.reset();
@@ -231,13 +231,13 @@ fn affected_fails_on_the_step_that_failed() {
     ws.write("base/src/lib.rs", "pub fn answer( {");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "a changed crate that doesn't build: {err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 
     // Its own tests pass; what uses it doesn't build.
     ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}"));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: check app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn affected_follows_the_resolved_graph() {
     ws.write("base/src/lib.rs", &LIB_TESTED.replace("answer", "answered"));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: check app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 
     // A change to `mid` itself is checked through `app`, and is not vouched for: no step runs its tests.
     ws.reset();
@@ -338,7 +338,7 @@ fn affected_follows_the_resolved_graph() {
     for ignore in [&["--ignore", "vendor/mid"][..], &[]] {
         let (code, err) = ws.affected(&[&["main"], ignore].concat());
         assert_eq!(code, Some(125), "{err}");
-        assert!(last(&err).contains("vendor/mid/src/lib.rs") && last(&err).contains("clippy and test lone; check app"), "{err}");
+        assert!(last(&err).contains("vendor/mid/src/lib.rs") && last(&err).contains("clippy and test lone; clippy app"), "{err}");
     }
     ws.write("vendor/mid/src/lib.rs", "pub fn mid() -> u32 {\n    base::answered()\n}\n");
     assert_eq!(ws.affected(&["main"]).0, Some(1), "app doesn't build");
@@ -355,7 +355,7 @@ fn affected_follows_the_resolved_graph() {
     ws.write("base/src/lib.rs", &LIB_TESTED.replace("answer", "answered"));
     let (code, err) = ws.affected_with(".", &["main"], &[("CARGO_NET_OFFLINE", "true")]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: check app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 }
 
 #[test]
@@ -515,4 +515,20 @@ fn affected_cant_tell_when_cargo_did_not_get_to_answer() {
     );
     let (code, err) = ws.affected_with(".", &["main"], &[("CARGO_NET_OFFLINE", "true")]);
     assert_eq!(code, Some(125), "{err}");
+}
+
+#[test]
+fn affected_tells_a_crate_from_another_of_its_name() {
+    let ws = Ws::new("same-name");
+    let manifest = |version: &str| format!("[package]\nname = \"base\"\nversion = \"{version}\"\nedition = \"2024\"\n");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nexclude = [\"old\"]\nresolver = \"3\"\n");
+    ws.write("old/Cargo.toml", &manifest("0.0.1"));
+    ws.write("old/src/lib.rs", "");
+    ws.write("base/Cargo.toml", &format!("{}\n[dev-dependencies]\nold = {{ package = \"base\", path = \"../old\" }}\n", manifest("0.0.0")));
+    ws.lock();
+    ws.commit("old");
+    ws.write("base/src/lib.rs", &LIB_TESTED.replace("2 + 2, 4", "3 + 3, 6"));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
 }

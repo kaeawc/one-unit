@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::Context;
 
-use crate::affected::{Dep, Node};
+use crate::affected::{Dep, Krate, Node};
 use crate::cargo;
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
@@ -89,7 +89,8 @@ pub(crate) fn workspace() -> anyhow::Result<(PathBuf, Vec<Node>)> {
             None
         };
         index.insert(id.clone(), nodes.len());
-        nodes.push(Node { name: text(package, "name")?, dir, member: members.contains(&id.as_str()), deps: Vec::new() });
+        let member = members.contains(&id.as_str());
+        nodes.push(Node { krate: Krate { name: text(package, "name")?, id }, dir, member, deps: Vec::new() });
     }
     for node in meta["resolve"]["nodes"].as_array().with_context(|| "can't tell, cargo metadata has no resolved graph")? {
         let Some(&from) = node["id"].as_str().and_then(|id| index.get(id)) else { continue };
