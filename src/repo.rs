@@ -323,6 +323,8 @@ impl Before {
                 File::create_new(before.at(path))?.write_all(content)?;
             }
         }
+        // It can have been a link to another directory of the checkout, and the lockfile would be written there.
+        anyhow::ensure!(made.contains(&root), "{} was no directory", root.display());
         if was(&root_lock, "blob").is_none() {
             // Git doesn't know the lockfile: what the manifests say is compared with the same versions then.
             // Cargo has just read or written it.
@@ -334,9 +336,12 @@ impl Before {
         for part in made {
             let lock = before.at(part).join("Cargo.lock");
             if fs::symlink_metadata(&lock).is_ok_and(|lock| lock.is_symlink()) {
-                let text = fs::read(&lock).with_context(|| format!("read {}", part.join("Cargo.lock").display()))?;
+                let text = fs::read(&lock);
                 fs::remove_file(&lock)?;
-                File::create_new(&lock)?.write_all(&text)?;
+                // One that leads nowhere is as good as none.
+                if let Ok(text) = text {
+                    File::create_new(&lock)?.write_all(&text)?;
+                }
             }
         }
         Ok(before)

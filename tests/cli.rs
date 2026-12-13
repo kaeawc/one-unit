@@ -1259,11 +1259,13 @@ fn affected_never_writes_the_lockfile_that_the_workspace_had_before() {
     ws.write("third/in/Cargo.toml", &package("in", ""));
     ws.write("third/in/src/lib.rs", "");
 
-    // It was a member of the workspace above it.
+    // It was a member of the workspace above it. A lockfile further up that leads nowhere doesn't matter.
+    std::os::unix::fs::symlink("nowhere", ws.root.join("Cargo.lock")).unwrap();
     ws.write("Cargo.toml", in_ws);
     ws.commit("above");
     ws.write("third/Cargo.toml", &own);
     cant_tell(None);
+    fs::remove_file(ws.root.join("Cargo.lock")).unwrap();
 
     // That one is above the repository.
     ws.reset();
@@ -1283,6 +1285,28 @@ fn affected_never_writes_the_lockfile_that_the_workspace_had_before() {
     ws.commit("beside");
     ws.write("third/Cargo.toml", &own);
     cant_tell(Some("the workspace had its root somewhere else"));
+}
+
+#[test]
+fn affected_writes_no_lockfile_where_the_root_was_a_link() {
+    let ws = Ws::with_shared("shared-link");
+    let root = "[workspace]\nmembers = [\"in\", \"../out\"]\nresolver = \"3\"\n";
+    ws.write(".gitignore", "Cargo.lock\n");
+    ws.write("out/Cargo.toml", &package("out", "").replace("edition", "workspace = \"../linked\"\nedition"));
+    ws.write("out/src/lib.rs", "");
+    for dir in ["real", "linked"] {
+        ws.write(&format!("{dir}/Cargo.toml"), root);
+        ws.write(&format!("{dir}/in/Cargo.toml"), &package("in", ""));
+        ws.write(&format!("{dir}/in/src/lib.rs"), "");
+    }
+    fs::rename(ws.dir.join("linked"), ws.root.join("linked")).unwrap();
+    std::os::unix::fs::symlink("real", ws.dir.join("linked")).unwrap();
+    ws.commit("a link");
+    fs::remove_file(ws.dir.join("linked")).unwrap();
+    fs::rename(ws.root.join("linked"), ws.dir.join("linked")).unwrap();
+    let (code, err) = ws.affected_in("linked", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("linked was no directory"), "{err}");
 }
 
 #[test]
