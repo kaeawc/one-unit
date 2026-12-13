@@ -1,4 +1,5 @@
-//! What a change to `Cargo.lock` or the root `Cargo.toml` is about, from its old and new text. No I/O.
+//! What a change to `Cargo.lock` or the root `Cargo.toml` is about, from its old and new text, and the features of each
+//! package, from what `cargo tree` prints. No I/O.
 //!
 //! `None` means it can't be narrowed. These are line scanners for the forms cargo and people write, not TOML parsers:
 //! what they don't recognize could affect any crate.
@@ -76,6 +77,41 @@ fn locked(block: &[&str]) -> Option<Locked> {
 fn string(value: &str) -> Option<String> {
     let inner = value.strip_prefix('"')?.strip_suffix('"')?;
     (!inner.contains(['"', '\\'])).then(|| inner.to_owned())
+}
+
+/// What `features` reads: `cargo tree --prefix none --format` with this.
+pub(crate) const TREE: &str = "{p}\t{f}";
+
+/// The features of each package that cargo builds. A package built for the host and for the target can have two sets. A
+/// package by path goes by its name and directory, because a change can give it another version, and the others by
+/// name, version and source.
+pub(crate) type Features = BTreeMap<String, BTreeSet<String>>;
+
+/// From `cargo tree`, with `prefix` taken off every directory.
+pub(crate) fn features(tree: &str, prefix: &str) -> Features {
+    let mut all = Features::new();
+    for (package, features) in tree.lines().filter_map(|line| line.split_once('\t')) {
+        let package = package.replacen(" (proc-macro)", "", 1);
+        let key = match (package.split_once(' '), package.split_once(" (/")) {
+            (Some((name, _)), Some((_, dir))) => {
+                let dir = format!("/{dir}");
+                format!("{name} ({}", dir.strip_prefix(prefix).unwrap_or(&dir))
+            }
+            _ => package,
+        };
+        // Cargo marks a package whose own dependencies it printed before.
+        all.entry(key).or_default().insert(features.trim_end_matches(" (*)").to_owned());
+    }
+    all
+}
+
+/// Whether a key of `Features` is this package.
+pub(crate) fn is_key(key: &str, name: &str, version: &str, by_path: bool) -> bool {
+    let Some(rest) = key.strip_prefix(name) else { return false };
+    if by_path {
+        return rest.starts_with(" (");
+    }
+    rest.strip_prefix(" v").and_then(|r| r.strip_prefix(version)).is_some_and(|r| r.is_empty() || r.starts_with(' '))
 }
 
 /// The keys of `[workspace.dependencies]` whose entries are new, different or gone, if that is all that changed in the
@@ -346,6 +382,41 @@ log = { path = "log" }
             ("log = \"0.4\"\n", "log = \"0.4\"\r\n"),
         ] {
             assert_eq!(edited(from, to), None, "{from:?} -> {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_package_has_the_features_of_each_build_of_it() {
+        let tree = "app v0.1.0 (/tmp/x/w/app)\t\nserde v1.0.2\tderive,std\nmac v1.0.0 (proc-macro)\tdefault\nserde v1.0.2\t\n\
+                    [build-dependencies]\nserde v1.0.2\tderive,std (*)\ntool v0.2.0 (proc-macro) (/tmp/x/w/tool)\t (*)\n\
+                    log v0.4.1 (https://example.com/log#0123abcd)\tstd\n";
+        let all = features(tree, "/tmp/x");
+        let list: Vec<_> = all.iter().map(|(key, f)| (key.as_str(), f.iter().map(String::as_str).collect::<Vec<_>>())).collect();
+        assert_eq!(
+            list,
+            [
+                ("app (/w/app)", vec![""]),
+                ("log v0.4.1 (https://example.com/log#0123abcd)", vec!["std"]),
+                ("mac v1.0.0", vec!["default"]),
+                ("serde v1.0.2", vec!["", "derive,std"]),
+                ("tool (/w/tool)", vec![""]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_is_the_package_of_its_name_and_version() {
+        assert!(is_key("serde v1.0.2", "serde", "1.0.2", false));
+        assert!(is_key("log v0.4.1 (https://example.com/log#0123abcd)", "log", "0.4.1", false));
+        assert!(is_key("app (/w/app)", "app", "0.1.0", true));
+        for (key, name, version, by_path) in [
+            ("serde v1.0.21", "serde", "1.0.2", false),
+            ("serde v1.0.2", "serde", "1.0.3", false),
+            ("serde_json v1.0.2", "serde", "1.0.2", false),
+            ("serde v1.0.2", "serde", "1.0.2", true),
+            ("app (/w/app)", "app", "0.1.0", false),
+        ] {
+            assert!(!is_key(key, name, version, by_path), "{key}");
         }
     }
 }

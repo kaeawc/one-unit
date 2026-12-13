@@ -172,6 +172,22 @@ The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and nar
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
+When a `Cargo.toml` or `Cargo.lock` changed, the features each package has in a build of the whole workspace are compared
+with the merge base too. Every member that uses a package that gained or lost one counts as changed: it may rely on a
+feature that only the changed crate asked for.
+
+```console
+one-unit: features changed of serde, used by b
+```
+
+The old features come from `cargo tree` on a copy of the merge base in the temporary directory, which is mostly links to
+your checkout. It downloads nothing. If it can't be read, a pass is 125: the merge base doesn't load, a path crate outside
+the repository is gone, or a package was never downloaded (`cargo fetch` at the merge base gets it).
+
+A member found this way can also rely on a feature that a third crate asks for. So when a step with such a member fails, it
+runs again with every member that uses a package the step built with other features than the whole workspace does. It is a
+failure if that fails too. Those members are linted, or their tests run, with it.
+
 It is a fast check before CI, not a replacement for it.
 
 ## Exit codes
@@ -191,8 +207,8 @@ bad usage.
 
 `affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
 (including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
-signal or clippy not installed after a step failed, and a changed file that no step covers or nothing compiled
-(see above). A step that fails, including a changed crate that doesn't build, is 1.
+signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, and
+features at the merge base that can't be read (see above). A step that fails, including a changed crate that doesn't build, is 1.
 
 `cargo test` exits 0 when a name matches nothing. `one-unit` doesn't. 125 is what `git bisect run` reads as
 "skip this commit", so on a long range this halves its way to the commit that broke a test, in your checkout:
@@ -234,9 +250,8 @@ git bisect run one-unit test rb::e2e serves_http
   although they ran: under `#[cfg(not(clippy))]`, or under `#[cfg(not(feature = "x"))]` when a dependent turns `x` on.
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
   So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
-  there while a feature is off. Nor does it look for crates that only share a dependency with the change: when the
-  change makes that dependency gain or lose a feature, they build as before on their own, and can still break in
-  a build of the whole workspace.
+  there while a feature is off. The features it compares are those of a build with tests. What breaks only in one without
+  them, because a dev-dependency asked for the feature, isn't noticed.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::deps::Locked;
+use crate::deps::{self, Features, Locked};
 
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +41,8 @@ pub(crate) struct Narrowed {
     pub(crate) files: Vec<PathBuf>,
     /// Nodes that are different although no file of ours in them changed. By index.
     pub(crate) seeds: BTreeSet<usize>,
+    /// Nodes that the whole workspace builds with other features than before the change. By index.
+    pub(crate) features: BTreeSet<usize>,
 }
 
 impl Narrowed {
@@ -82,6 +84,8 @@ impl Narrowed {
 pub(crate) struct Plan {
     /// Members with a changed file, or that use a package a narrowed file changed: nothing else tests it.
     pub(crate) changed: Vec<Krate>,
+    /// Those of `changed` that are there only for a package whose features changed.
+    pub(crate) found: Vec<Krate>,
     /// Members that use a changed package, and are not changed themselves.
     pub(crate) dependents: Vec<Krate>,
     /// Configuration that can break members it isn't in.
@@ -155,36 +159,16 @@ pub(crate) fn plan(
         }
     }
 
-    let mut users = vec![Vec::new(); nodes.len()];
-    for (user, node) in nodes.iter().enumerate() {
-        for dep in &node.deps {
-            users[dep.to].push((user, dep.dev));
-        }
-    }
-    // Users of these packages, and of those. A dev edge adds the user but is not followed.
-    let users_of = |used: &BTreeSet<usize>| {
-        let mut expanded = used.clone();
-        let mut queue: Vec<usize> = used.iter().copied().collect();
-        let mut found = BTreeSet::new();
-        while let Some(used) = queue.pop() {
-            for &(user, dev) in &users[used] {
-                found.insert(user);
-                if !dev && expanded.insert(user) {
-                    queue.push(user);
-                }
-            }
-        }
-        found
-    };
-    touched.extend((&narrowed.seeds | &users_of(&narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
-    let dependents = &users_of(&touched) - &touched;
+    let reached = |seeds: &BTreeSet<usize>| (seeds | &users_of(nodes, seeds)).into_iter().filter(|&i| nodes[i].member);
+    touched.extend(reached(&narrowed.seeds));
+    let found = &reached(&narrowed.features).collect() - &touched;
+    touched.extend(&found);
+    let dependents = &users_of(nodes, &touched) - &touched;
 
-    let members = |set: BTreeSet<usize>| -> Vec<Krate> {
-        set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect::<BTreeSet<_>>().into_iter().collect()
-    };
     Plan {
-        changed: members(touched),
-        dependents: members(dependents),
+        changed: members(nodes, touched).into_iter().collect(),
+        found: members(nodes, found).into_iter().collect(),
+        dependents: members(nodes, dependents).into_iter().collect(),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
         unloaded: unloaded.into_iter().collect(),
@@ -192,6 +176,46 @@ pub(crate) fn plan(
         sources: sources.into_iter().collect(),
         members: nodes.iter().filter(|n| n.member).count(),
     }
+}
+
+/// Users of these packages, and of those. A dev edge adds the user but is not followed.
+fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut users = vec![Vec::new(); nodes.len()];
+    for (user, node) in nodes.iter().enumerate() {
+        for dep in &node.deps {
+            users[dep.to].push((user, dep.dev));
+        }
+    }
+    let mut expanded = used.clone();
+    let mut queue: Vec<usize> = used.iter().copied().collect();
+    let mut found = BTreeSet::new();
+    while let Some(used) = queue.pop() {
+        for &(user, dev) in &users[used] {
+            found.insert(user);
+            if !dev && expanded.insert(user) {
+                queue.push(user);
+            }
+        }
+    }
+    found
+}
+
+fn members(nodes: &[Node], set: BTreeSet<usize>) -> BTreeSet<Krate> {
+    set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect()
+}
+
+/// The packages that are in both and have other features in one. By index.
+pub(crate) fn refeatured(nodes: &[Node], one: &Features, other: &Features) -> BTreeSet<usize> {
+    let keys: Vec<_> = one.iter().filter(|(key, features)| other.get(*key).is_some_and(|f| f != *features)).map(|(key, _)| key).collect();
+    let is = |n: &Node| keys.iter().any(|key| deps::is_key(key, &n.krate.name, &n.version, n.dir.is_some()));
+    (0..nodes.len()).filter(|&i| is(&nodes[i])).collect()
+}
+
+/// The members that decide the features of a package that `step` doesn't build as `whole`, the whole workspace, does: all
+/// that use it, and itself. Whoever asks for a feature of a package uses it.
+pub(crate) fn askers(nodes: &[Node], step: &Features, whole: &Features) -> BTreeSet<Krate> {
+    let short = refeatured(nodes, step, whole);
+    members(nodes, &short | &users_of(nodes, &short))
 }
 
 /// The package whose directory is the deepest one containing `path`.
@@ -529,5 +553,43 @@ mod tests {
         assert_eq!(files(&p.outside), ["README.md", "docsy.md"]);
         let p = plan_ignoring(&nodes, &["Cargo.toml"], &["Cargo.toml"]);
         assert_eq!(p.unchecked().len(), 1, "a workspace-wide file is not ignorable");
+    }
+
+    /// What `cargo tree` says: each package with its features.
+    fn features(of: &[(&str, &str)]) -> Features {
+        of.iter().map(|&(name, features)| (format!("{name} v0.0.0"), BTreeSet::from([features.to_owned()]))).collect()
+    }
+
+    #[test]
+    fn who_uses_a_package_whose_features_changed_is_found() {
+        let nodes = graph(&[
+            ("serde", None, false, &[]),
+            ("log", None, false, &[]),
+            ("a", Some("a"), true, &[("serde", false)]),
+            ("b", Some("b"), true, &[("serde", false)]),
+            ("user", Some("user"), true, &[("b", false)]),
+            ("lone", Some("lone"), true, &[("log", false)]),
+        ]);
+        let now = features(&[("serde", "std"), ("log", ""), ("new", "x")]);
+        let refeatured = refeatured(&nodes, &now, &features(&[("serde", "derive,std"), ("log", ""), ("gone", "x")]));
+        assert_eq!(refeatured, BTreeSet::from([0]));
+        let narrowed = Narrowed { features: refeatured, ..Narrowed::default() };
+        let p = plan(Path::new("/w"), &nodes, &[PathBuf::from("/w/a/Cargo.toml")], &narrowed, &[], &[]);
+        assert_eq!((names(&p), strs(&p.found)), ((vec!["a", "b", "user"], vec![]), vec!["b", "user"]));
+    }
+
+    #[test]
+    fn who_uses_what_a_step_builds_with_other_features_is_asked() {
+        let nodes = graph(&[
+            ("serde", None, false, &[]),
+            ("log", None, false, &[]),
+            ("b", Some("b"), true, &[("serde", false), ("log", false)]),
+            ("c", Some("c"), true, &[("log", true)]),
+            ("lone", Some("lone"), true, &[("serde", false)]),
+        ]);
+        let whole = features(&[("serde", ""), ("log", "std")]);
+        let names = |step| askers(&nodes, &step, &whole).into_iter().map(|k| k.name).collect::<Vec<_>>();
+        assert_eq!(names(features(&[("serde", ""), ("log", "")])), ["b", "c"]);
+        assert_eq!(names(features(&[("serde", ""), ("log", "std")])), [""; 0]);
     }
 }

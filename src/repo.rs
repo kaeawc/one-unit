@@ -1,9 +1,9 @@
-//! The git and cargo facts `affected` and `--range` start from, and the worktree `--range` runs in. Nothing else
-//! here writes, except what cargo itself writes.
+//! The git and cargo facts `affected` and `--range` start from, the worktree `--range` runs in, and the copy that `affected`
+//! reads the features before the change from. Nothing else here writes, except what cargo itself writes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, TryLockError};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +12,7 @@ use anyhow::Context;
 
 use crate::affected::{Dep, Krate, Narrowed, Node};
 use crate::depinfo::{self, Artifact};
+use crate::deps::Features;
 use crate::range::{Commit, Range};
 use crate::{cargo, deps, say};
 
@@ -256,9 +257,159 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
     unread
 }
 
-/// The workspace root and cargo's resolved graph for this platform, with default or all features: every package,
-/// with what it uses.
-pub(crate) fn workspace(all_features: bool) -> anyhow::Result<(PathBuf, Vec<Node>)> {
+/// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched
+/// is put back, and all else is a link to the checkout. So making it takes as long as the change is big.
+struct Before {
+    /// Stands for `/`: a crate by path outside the repository has to be where the manifests say.
+    dir: PathBuf,
+}
+
+impl Before {
+    /// `outside` are the path crates that aren't below `top`.
+    fn new(top: &Path, merge_base: &str, root: &Path, changed: &[PathBuf], outside: &BTreeSet<&Path>) -> anyhow::Result<Self> {
+        #[expect(clippy::disallowed_methods, reason = "below the repository, cargo would take it for a part of it")]
+        let temp = std::env::temp_dir().canonicalize().context("no temporary directory")?;
+        let dir = temp.join(format!("one-unit-before-{:016x}", RandomState::new().build_hasher().finish()));
+        fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let before = Self { dir };
+
+        // Never a link: cargo writes it when it is out of date.
+        let lock = root.join("Cargo.lock");
+        let put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([lock.as_path()]).collect();
+        let parts: BTreeSet<&Path> = put_back.iter().flat_map(|p| p.ancestors().skip(1).take_while(|a| a.starts_with(top))).collect();
+        let old = objects(top, merge_base, &put_back | &parts, &before.dir.join("names"))?;
+        let was = |path: &Path, kind: &str| old.get(path).filter(|(is, _)| is == kind);
+        // Cargo doesn't load a directory that `crates/*` matches and that has no manifest, so one that is new is left out.
+        for part in parts.iter().filter(|part| was(part, "tree").is_some()) {
+            fs::create_dir_all(before.at(part))?;
+            // One that the change removed has no entries.
+            for entry in fs::read_dir(part).into_iter().flatten() {
+                let path = entry?.path();
+                // Git names a repository in this one, and not the files in it.
+                if !parts.contains(&*path) && (path.is_dir() || !put_back.contains(&*path)) {
+                    link(&path, &before.at(&path))?;
+                }
+            }
+        }
+        for path in outside {
+            let at = before.at(path);
+            // It can be in one that is there already.
+            if at.symlink_metadata().is_err() {
+                fs::create_dir_all(at.parent().context("a crate at the top of the disk")?)?;
+                link(path, &at)?;
+            }
+        }
+        for path in &put_back {
+            if let Some((_, text)) = was(path, "blob") {
+                fs::write(before.at(path), text)?;
+            }
+        }
+        if was(&lock, "blob").is_none() && lock.exists() {
+            // Git doesn't know the lockfile: what the manifests say is compared with the same versions then.
+            fs::copy(&lock, before.at(&lock))?;
+        }
+        Ok(before)
+    }
+
+    fn at(&self, path: &Path) -> PathBuf {
+        self.dir.join(path.strip_prefix("/").unwrap_or(path))
+    }
+}
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        // Doesn't follow the links.
+        if let Err(e) = remove_all(&self.dir) {
+            say(&format!("{e:#}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn link(to: &Path, at: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(to, at)
+}
+
+#[cfg(not(unix))]
+fn link(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// What each path is at this commit, `blob` or `tree`, with the content. Those it doesn't have are left out. `names` is a
+/// file to ask git with.
+fn objects<'a>(top: &Path, commit: &str, paths: BTreeSet<&'a Path>, names: &Path) -> anyhow::Result<BTreeMap<&'a Path, (String, Vec<u8>)>> {
+    let ask: Vec<_> = paths.iter().map(|f| format!("{commit}:{}", f.strip_prefix(top).unwrap_or(f).display())).collect();
+    anyhow::ensure!(!ask.iter().any(|name| name.contains('\n')), "a file's name has a line end in it");
+    fs::write(names, ask.join("\n"))?;
+    let out =
+        Command::new("git").arg("-C").arg(top).args(["cat-file", "--batch"]).stdin(File::open(names)?).output().context("start git")?;
+    anyhow::ensure!(out.status.success(), "`git cat-file` said: {}", String::from_utf8_lossy(&out.stderr).trim());
+    // `<id> <type> <size>` and the content, or only a line that says the name, or the id of a submodule, and why not.
+    let mut rest = &out.stdout[..];
+    let mut next = || {
+        let (header, after) = rest.split_at_checked(rest.iter().position(|b| *b == b'\n')?)?;
+        rest = &after[1..];
+        let header = String::from_utf8_lossy(header);
+        let [id, kind, size] = header.split(' ').collect::<Vec<_>>()[..] else { return Some(None) };
+        let Some(size) = size.parse().ok().filter(|_| !id.contains(':')) else { return Some(None) };
+        let (text, after) = rest.split_at_checked(size)?;
+        rest = after.get(1..)?;
+        Some(Some((kind.to_owned(), text.to_vec())))
+    };
+    let mut found = BTreeMap::new();
+    for path in paths {
+        found.extend(next().context("`git cat-file` printed something else")?.map(|object| (path, object)));
+    }
+    Ok(found)
+}
+
+/// The workspace as cargo resolves it for this platform, with default or all features.
+pub(crate) struct Workspace {
+    pub(crate) root: PathBuf,
+    /// Every package, with what it uses.
+    pub(crate) nodes: Vec<Node>,
+    host: String,
+    pub(crate) all_features: bool,
+}
+
+impl Workspace {
+    /// The features each package has when cargo builds these crates together, or the whole workspace. Not from `cargo
+    /// metadata`: what it says includes features that only another platform's build has, or only a build script's.
+    pub(crate) fn features(&self, crates: Option<&[Krate]>) -> anyhow::Result<Features> {
+        self.tree(&self.root, "", crates)
+    }
+
+    /// The features each package of the whole workspace had at the merge base. Downloads nothing.
+    pub(crate) fn features_before(&self, top: &Path, merge_base: &str, changed: &[PathBuf]) -> anyhow::Result<Features> {
+        let dirs = self.nodes.iter().filter_map(|n| n.dir.as_deref());
+        let outside = dirs.filter(|dir| !dir.starts_with(top) && !top.starts_with(dir)).collect();
+        let before = Before::new(top, merge_base, &self.root, changed, &outside)?;
+        self.tree(&before.at(&self.root), &before.dir.to_string_lossy(), None)
+    }
+
+    /// Runs where we were started, for the toolchain and the configuration of the checkout.
+    fn tree(&self, root: &Path, prefix: &str, crates: Option<&[Krate]>) -> anyhow::Result<Features> {
+        let mut tree = cargo();
+        tree.args(["tree", "--offline", "--color", "never", "--prefix", "none", "--format", deps::TREE, "--target", &self.host]);
+        tree.arg("--manifest-path").arg(root.join("Cargo.toml")).args(self.all_features.then_some("--all-features"));
+        match crates {
+            Some(crates) => tree.args(crates.iter().flat_map(|k| ["-p", &k.id])),
+            None => tree.arg("--workspace"),
+        };
+        let out = tree.stdin(Stdio::null()).output().context("start cargo")?;
+        if !out.status.success() {
+            // In one line, without what came before the error, the advice after it and the directory of the copy.
+            let said = String::from_utf8_lossy(&out.stderr).replace(prefix, "");
+            let error = said.lines().map(str::trim).skip_while(|l| !l.starts_with("error")).take_while(|l| !l.starts_with("note:"));
+            anyhow::bail!("{}", error.filter(|l| !l.is_empty() && *l != "Caused by:").collect::<Vec<_>>().join(": "));
+        }
+        let features = deps::features(&String::from_utf8(out.stdout).context("`cargo tree` printed something else")?, prefix);
+        anyhow::ensure!(!features.is_empty(), "`cargo tree` printed something else");
+        Ok(features)
+    }
+}
+
+pub(crate) fn workspace(all_features: bool) -> anyhow::Result<Workspace> {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").stdin(Stdio::null()).output();
     let rustc = rustc.context("start rustc")?;
     let version = String::from_utf8_lossy(&rustc.stdout);
@@ -320,5 +471,5 @@ pub(crate) fn workspace(all_features: bool) -> anyhow::Result<(PathBuf, Vec<Node
             nodes[from].deps.push(Dep { to, dev });
         }
     }
-    Ok((root, nodes))
+    Ok(Workspace { root, nodes, host: host.to_owned(), all_features })
 }

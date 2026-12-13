@@ -22,9 +22,11 @@ use anyhow::Context;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 
-use affected::Krate;
+use affected::{Krate, Plan};
 use depinfo::Artifact;
+use deps::Features;
 use range::Range;
+use repo::Workspace;
 use unit::{Extra, Tally, Tests, Unit, Verdict};
 
 #[derive(Parser)]
@@ -348,20 +350,119 @@ fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
     Ok((child.wait()?, artifacts))
 }
 
+/// What the steps showed about the changed source files.
+#[derive(Default)]
+struct Seen {
+    /// The crates that clippy was run for, and what it compiled.
+    crates: Vec<Krate>,
+    linted: Vec<Artifact>,
+    /// Those that clippy didn't compile.
+    unread: BTreeSet<PathBuf>,
+    /// Those that clippy did and the tests didn't.
+    untested: BTreeSet<PathBuf>,
+}
+
+/// Runs clippy or the tests of these crates, and says whether it passed.
+fn step(verb: &str, crates: &[Krate], plan: &Plan, workspace: &Workspace, seen: &mut Seen) -> anyhow::Result<bool> {
+    let (root, all_features) = (&workspace.root, workspace.all_features);
+    let mut cmd = cargo();
+    cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
+    cmd.args(all_features.then_some("--all-features"));
+    cmd.args(crates.iter().flat_map(|k| ["-p", &k.id]));
+    let status = if verb == "clippy" {
+        // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
+        cmd.args(["--message-format", "json-render-diagnostics", "--", "-D", "warnings"]);
+        let (status, artifacts) = compile(cmd)?;
+        (seen.crates, seen.linted) = (crates.to_vec(), artifacts);
+        if status.success() {
+            seen.unread = repo::unread(root, &plan.sources, &seen.linted.iter().collect::<Vec<_>>());
+        }
+        status
+    } else if !all_features && seen.crates.iter().any(|k| !crates.contains(k)) && seen.linted.iter().any(|a| !a.features.is_empty()) {
+        // Clippy ran with other crates too, and so with the features they ask for. The tests run without.
+        let mut no_run = cargo();
+        no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
+        let (status, built) = compile(no_run)?;
+        if status.success() {
+            // Named: a file that clippy read with other features than the tests have, and that no test read.
+            let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
+            let others = repo::unread(root, &plan.sources, &seen.linted.iter().filter(other).collect::<Vec<_>>());
+            seen.untested = repo::unread(root, &plan.sources, &built.iter().collect::<Vec<_>>());
+            seen.untested.retain(|file| !others.contains(file));
+            cmd.status().context("start cargo")?
+        } else {
+            status
+        }
+    } else {
+        seen.untested.clear();
+        cmd.status().context("start cargo")?
+    };
+    if !status.success() {
+        // Cargo that never got to compile is not a crate that failed.
+        // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
+        let killed = status.code().is_none() || (verb == "clippy" && status.code() == Some(255));
+        anyhow::ensure!(!killed, "can't tell, cargo was killed ({verb})");
+        if verb == "clippy" {
+            let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+            anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
+        }
+    }
+    Ok(status.success())
+}
+
+/// The features of every package in a build of the whole workspace, at the merge base and now.
+fn features_around(workspace: &Workspace, top: &Path, merge_base: &str, files: &[PathBuf]) -> anyhow::Result<(Features, Features)> {
+    std::thread::scope(|scope| {
+        let now = scope.spawn(|| workspace.features(None));
+        let before = workspace.features_before(top, merge_base, files);
+        Ok((before?, now.join().map_err(|_| anyhow::anyhow!("reading the features panicked"))??))
+    })
+}
+
+/// The members that a step needs besides `crates`, so that each package in it is built with the features it has in the
+/// whole workspace, `whole`.
+fn askers(workspace: &Workspace, crates: &[Krate], whole: &Features) -> anyhow::Result<BTreeSet<Krate>> {
+    let mut more = BTreeSet::new();
+    loop {
+        // Each can bring packages of its own.
+        let step = workspace.features(Some(&[crates, &more.iter().cloned().collect::<Vec<_>>()].concat())).context("can't tell")?;
+        let before = more.len();
+        more.extend(affected::askers(&workspace.nodes, &step, whole).into_iter().filter(|k| !crates.contains(k)));
+        if more.len() == before {
+            return Ok(more);
+        }
+    }
+}
+
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
 fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
-    let (root, nodes) = repo::workspace(all_features)?;
+    let workspace = repo::workspace(all_features)?;
+    let (root, nodes) = (&workspace.root, &workspace.nodes);
     let merge_base = repo::merge_base(&top, base)?;
     let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
     let what = format!("affected {base}{}", if all_features { " --all-features" } else { "" });
 
     let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
-    let narrowed = repo::narrow(&top, &merge_base, &root, &nodes, &files);
-    let plan = affected::plan(&root, &nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &ignore);
+    let mut narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
+    let manifests = repo::manifest_dirs(&top, &files);
+    let mut plan = affected::plan(root, nodes, &files, &narrowed, &manifests, &ignore);
+    // Nothing else changes the features of a package. If every member is checked anyway, nobody is left to find.
+    let mut whole = None;
+    let mut blind = None;
+    if plan.changed.len() < plan.members && files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock")) {
+        match features_around(&workspace, &top, &merge_base, &files) {
+            Ok((before, now)) => {
+                narrowed.features = affected::refeatured(nodes, &now, &before);
+                plan = affected::plan(root, nodes, &files, &narrowed, &manifests, &ignore);
+                whole = Some(now);
+            }
+            Err(e) => blind = Some(format!("{e:#}")),
+        }
+    }
     let shown =
         |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
     if !plan.outside.is_empty() {
@@ -370,8 +471,12 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
 
     let names = |crates: &[&Krate]| crates.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ");
     let (changed, dependents): (Vec<_>, Vec<_>) = (plan.changed.iter().collect(), plan.dependents.iter().collect());
+    if !plan.found.is_empty() {
+        let packages = narrowed.features.iter().map(|&i| &nodes[i].krate).collect::<Vec<_>>();
+        eprintln!("one-unit: features changed of {}, used by {}", names(&packages), names(&plan.found.iter().collect::<Vec<_>>()));
+    }
     // Clippy type-checks the dependents too, and in one run, so nothing is built a second time for them.
-    let steps = [("clippy", [&changed[..], &dependents].concat()), ("test", changed.clone())];
+    let steps = [("clippy", [&plan.changed[..], &plan.dependents].concat()), ("test", plan.changed.clone())];
     anyhow::ensure!(
         !plan.changed.is_empty() || !plan.dependents.is_empty(),
         "can't tell, no changed file belongs to a crate{}",
@@ -381,50 +486,22 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             format!(" (workspace-wide: {})", shown(&plan.workspace_wide.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
         }
     );
-    let mut linted = Vec::new();
-    let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
-    for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
-        let mut cmd = cargo();
-        cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
-        cmd.args(all_features.then_some("--all-features"));
-        cmd.args(crates.iter().flat_map(|k| ["-p", &k.id]));
-        let status = if verb == "clippy" {
-            // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
-            cmd.args(["--message-format", "json-render-diagnostics", "--", "-D", "warnings"]);
-            let (status, artifacts) = compile(cmd)?;
-            linted = artifacts;
-            if status.success() {
-                unread = repo::unread(&root, &plan.sources, &linted.iter().collect::<Vec<_>>());
+    let mut seen = Seen::default();
+    let mut helpers = BTreeSet::new();
+    for (verb, mut crates) in steps {
+        while !crates.is_empty() && !step(verb, &crates, &plan, &workspace, &mut seen)? {
+            // The crates found by their features have nothing else to do with the change, and one can use a feature that only
+            // some other crate asks for. That isn't the change's fault, so it has to fail with that crate too.
+            let more = match &whole {
+                Some(whole) if !plan.found.is_empty() => askers(&workspace, &crates, whole)?,
+                _ => BTreeSet::new(),
+            };
+            if more.is_empty() {
+                return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&crates.iter().collect::<Vec<_>>()))));
             }
-            status
-        } else if !all_features && !dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
-            // Clippy ran with the dependents, and so with the features they ask for. The tests run without.
-            let mut no_run = cargo();
-            no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
-            let (status, built) = compile(no_run)?;
-            if status.success() {
-                // Named: a file that clippy read with other features than the tests have, and that no test read.
-                let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
-                let others = repo::unread(&root, &plan.sources, &linted.iter().filter(other).collect::<Vec<_>>());
-                untested = repo::unread(&root, &plan.sources, &built.iter().collect::<Vec<_>>());
-                untested.retain(|file| !others.contains(file));
-                cmd.status().context("start cargo")?
-            } else {
-                status
-            }
-        } else {
-            cmd.status().context("start cargo")?
-        };
-        if !status.success() {
-            // Cargo that never got to compile is not a crate that failed.
-            // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
-            let killed = status.code().is_none() || (verb == "clippy" && status.code() == Some(255));
-            anyhow::ensure!(!killed, "can't tell, cargo was killed ({verb})");
-            if verb == "clippy" {
-                let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-                anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
-            }
-            return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&crates))));
+            eprintln!("one-unit: {verb} again with {}, for the features of the whole workspace", names(&more.iter().collect::<Vec<_>>()));
+            crates.extend(more.iter().cloned());
+            helpers.extend(more);
         }
     }
 
@@ -435,9 +512,13 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     if !plan.dependents.is_empty() {
         ran.push(format!("clippy {}", names(&dependents)));
     }
+    if !helpers.is_empty() {
+        ran.push(format!("built with {}", names(&helpers.iter().collect::<Vec<_>>())));
+    }
     let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
-    let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
+    let Seen { unread, untested, .. } = &seen;
+    let untested: Vec<&Path> = untested.difference(unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let mut reasons = Vec::new();
     if !unchecked.is_empty() {
@@ -450,6 +531,9 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     if !untested.is_empty() {
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
         reasons.push(format!("{} {why}", shown(&untested)));
+    }
+    if let Some(why) = blind {
+        reasons.push(format!("the features before the change can't be read, so it can break a crate that only shares a dependency: {why}"));
     }
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran))
