@@ -23,7 +23,7 @@ In GitHub Actions, with the version pinned:
     tool: one-unit@0.2.0
 ```
 
-Each [release](https://github.com/kaeawc/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
+Each [release](https://github.com/tinkworks/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
 `.sha256` for Linux (x86_64 and arm64, static) and macOS (arm64).
 
 ## Use
@@ -74,7 +74,7 @@ unit gets a line, and the last line is the answer for all: 1 if one failed, else
 units run at once as there are cores, and on Linux at most one for each 512 MB of free memory. macOS doesn't say how much
 is free in a file, so there it is cores only. `--jobs <n>` sets another number.
 
-On kaeawc/rust-build at b48230e, an Apple M3 Max busy with other builds (load 31 to 43), 13 December 2026, everything built
+On tinkworks/rust-build at b48230e, an Apple M3 Max busy with other builds (load 31 to 43), 13 December 2026, everything built
 before, medians of 7 rounds:
 
 | | Time |
@@ -101,7 +101,7 @@ one-unit: dc6ca3e FAILED (1.76 s) docs: per-worktree disk cost and a recommended
 one-unit: FAILED: rb::e2e no_compile_time_manifest_dir_outside_build_scripts: first at dc6ca3e, and the test is new there: 377bd7c doesn't have it (52.59 s)
 ```
 
-That is kaeawc/rust-build on an Apple M3 Max busy with other builds, 13 December 2026, with nothing built before. The same
+That is tinkworks/rust-build on an Apple M3 Max busy with other builds, 13 December 2026, with nothing built before. The same
 command again took 7.59 s.
 
 Each commit gets a line, and only the one that fails shows its output. The result also says what came before it: the
