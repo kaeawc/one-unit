@@ -15,7 +15,8 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Instant;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
 use affected::Krate;
 use depinfo::Artifact;
@@ -90,14 +91,19 @@ fn main() -> ExitCode {
     let start = Instant::now();
     match run(Cli::parse().command) {
         Ok((verdict, what)) => {
-            eprintln!("one-unit: {verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64());
+            say(&format!("{verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64()));
             ExitCode::from(verdict.code())
         }
         Err(e) => {
-            eprintln!("one-unit: {e:#}");
+            say(&format!("{e:#}"));
             ExitCode::from(Verdict::Unknown("").code())
         }
     }
+}
+
+/// Nobody reading it doesn't change the answer, so this doesn't panic as `eprintln!` does.
+pub(crate) fn say(line: &str) {
+    drop(writeln!(std::io::stderr(), "one-unit: {line}"));
 }
 
 fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
@@ -105,7 +111,10 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
         Cmd::Test { unit, name, range, cargo } => {
             let what = format!("{unit} {name}");
             match range {
-                Some(range) => walk(&what, || test_command(&unit, &name, &cargo), &range),
+                Some(range) => {
+                    refuse_paths(&cargo);
+                    walk(&what, || test_command(&unit, &name, &cargo), &range)
+                }
                 None => Ok((test(test_command(&unit, &name, &cargo))?, what)),
             }
         }
@@ -154,13 +163,22 @@ fn test(mut cmd: Command) -> anyhow::Result<Verdict> {
     Ok(tally.verdict(child.wait()?.success()))
 }
 
+/// Bad usage with `--range`: these would have every commit test the same tree, or build into the same folder as it.
+fn refuse_paths(extra: &[OsString]) {
+    let flags = ["--manifest-path", "--target-dir"];
+    let given = |flag: &&str| extra.iter().any(|arg| arg.to_string_lossy().split('=').next() == Some(flag));
+    if let Some(flag) = flags.iter().find(|flag| given(flag)) {
+        let why = format!("{flag} can't go with --range, which has its own directories: start one-unit in the directory you want instead");
+        Cli::command().error(ErrorKind::ArgumentConflict, why).exit();
+    }
+}
+
 /// Runs the test at each commit of the range, oldest first, up to the first that fails. Only that one's output is shown.
 fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Result<(Verdict, String)> {
     let commits = repo::commits(range)?;
     let prefix = repo::prefix()?;
     // Not the checkout's own: an old commit's binary would replace the current one.
-    let build = repo::target_dir()?.join("one-unit-range");
-    let tree = repo::Worktree::add(&build, &commits[0].sha)?;
+    let tree = repo::Worktree::new(&repo::target_dir()?.join("one-unit-range"))?;
     let mut seen = Vec::new();
     for commit in commits {
         let start = Instant::now();
@@ -171,7 +189,9 @@ fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Res
             for var in repo::GIT_ENV {
                 cmd.env_remove(var);
             }
-            let out = cmd.current_dir(dir).env("CARGO_TARGET_DIR", &build).output().context("start cargo")?;
+            // Both: a `build.build-dir` in the user's configuration would take part of it elsewhere.
+            cmd.env("CARGO_TARGET_DIR", &tree.build).env("CARGO_BUILD_BUILD_DIR", &tree.build);
+            let out = cmd.current_dir(dir).output().context("start cargo")?;
             let mut tally = Tally::default();
             out.stdout.split(|b| *b == b'\n').for_each(|line| tally.read(&String::from_utf8_lossy(line)));
             let verdict = tally.verdict(out.status.success());
@@ -185,7 +205,7 @@ fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Res
         } else {
             Verdict::Unknown("it doesn't have this directory")
         };
-        eprintln!("one-unit: {} {verdict} ({:.2} s) {}", commit.short, start.elapsed().as_secs_f64(), commit.subject);
+        say(&format!("{} {verdict} ({:.2} s) {}", commit.short, start.elapsed().as_secs_f64(), commit.subject));
         let failed = verdict == Verdict::Failed;
         seen.push((commit.short, verdict));
         if failed {

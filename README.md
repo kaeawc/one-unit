@@ -50,15 +50,16 @@ first-parent commit after it, oldest first, and stops at the first that fails. `
 
 ```console
 $ one-unit test rb::e2e no_compile_time_manifest_dir_outside_build_scripts --range 4a1ca65..dc6ca3e
-one-unit: 4a1ca65 can't tell, no test has that exact name (12.99 s) Sanctioned unsafe boundary crates with enforced SAFETY comments (#77)
-one-unit: 3a5e777 can't tell, no test has that exact name (0.88 s) docs: docs/benchmarks.md as the one source of published numbers (#83)
-one-unit: 377bd7c can't tell, no test has that exact name (0.92 s) release: opt-in crates.io publishing through trusted publishing (#85)
+one-unit: 4a1ca65 can't tell, no test has that exact name (46.10 s) Sanctioned unsafe boundary crates with enforced SAFETY comments (#77)
+one-unit: 3a5e777 can't tell, no test has that exact name (2.67 s) docs: docs/benchmarks.md as the one source of published numbers (#83)
+one-unit: 377bd7c can't tell, no test has that exact name (1.59 s) release: opt-in crates.io publishing through trusted publishing (#85)
 ...
-one-unit: dc6ca3e FAILED (1.37 s) docs: per-worktree disk cost and a recommended setup for many worktrees (#86)
-one-unit: FAILED: rb::e2e no_compile_time_manifest_dir_outside_build_scripts: first at dc6ca3e, and the test is new there: 377bd7c doesn't have it (16.34 s)
+one-unit: dc6ca3e FAILED (1.76 s) docs: per-worktree disk cost and a recommended setup for many worktrees (#86)
+one-unit: FAILED: rb::e2e no_compile_time_manifest_dir_outside_build_scripts: first at dc6ca3e, and the test is new there: 377bd7c doesn't have it (52.59 s)
 ```
 
-That is kaeawc/rust-build on an Apple M3 Max, 13 December 2026, with nothing built before.
+That is kaeawc/rust-build on an Apple M3 Max busy with other builds, 13 December 2026, with nothing built before. The same
+command again took 7.59 s.
 
 Each commit gets a line, and only the one that fails shows its output. The result also says what came before it: the
 test passed there, the test is new in the commit that fails (two changes clashed, and the repair may belong to the
@@ -66,7 +67,8 @@ other one), or so many commits in between can't tell.
 
 Your checkout is not touched. The commits are checked out in a git worktree of its own in the temporary directory,
 removed at the end and, if a run was killed, by the next one; your git hooks don't run. It builds into
-`one-unit-range` in your target folder and keeps that for the next run. `cargo clean` removes it.
+`one-unit-range` in your target folder and keeps that for the next run. `cargo clean` removes it. Each commit starts from
+freshly written files, so the workspace's own crates are built again for each, and its dependencies only when they change.
 
 ## Affected
 
@@ -141,7 +143,8 @@ It is a fast check before CI, not a replacement for it.
 With `--range`, 0 is a pass at the bad commit with no failure before it, and 1 is a commit that fails after the good
 one. 125 is a good commit that already fails, no answer at the bad one and no failure before it, an unknown
 commit, two ends that are the same, a good one that isn't a first-parent ancestor of the bad one, another run using the
-build folder, and a directory in the way of the worktree.
+build folder or the worktree, and a directory in the way of the worktree. `--manifest-path` or `--target-dir` after `--` is
+bad usage.
 
 `affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
 (including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
@@ -161,9 +164,10 @@ git bisect run one-unit test rb::e2e serves_http
 - It runs cargo, so it is as fast as cargo's build cache lets it be.
 - Only tests using Rust's standard harness.
 - `--range` runs every commit in turn, up to the first that fails, on this platform and with the same cargo
-  arguments. An absolute path in those (`--manifest-path`) still leads to your checkout. Submodules aren't checked out,
-  and cargo doesn't see a `.cargo/config.toml` or `rust-toolchain.toml` above the repository. It can't tell a commit
-  that doesn't build from one without the test's target. It needs `git` on `PATH`.
+  arguments. It takes no `--manifest-path` or `--target-dir`, which would lead every commit to the same tree: start it in
+  the directory you want instead. Submodules aren't checked out, and cargo doesn't see a `.cargo/config.toml` or
+  `rust-toolchain.toml` above the repository. It can't tell a commit that doesn't build from one without the test's
+  target. It needs `git` on `PATH`.
 - `affected` uses this platform, and default features or all of them: it takes no other cargo arguments, because a
   feature one crate has and a dependent lacks would read as a failure. With `--all-features`, code that is only
   there while a feature is off isn't checked. A crate that uses a changed crate or package only for another

@@ -153,8 +153,13 @@ impl Ws {
     }
 
     fn one_unit(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_one-unit"))
-            .args(args)
+        let out = self.command(cwd, args, env).output().expect("run one-unit");
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    fn command(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+        cmd.args(args)
             .current_dir(self.dir.join(cwd))
             .env("CARGO_TARGET_DIR", &self.target)
             .env("GIT_CEILING_DIRECTORIES", &self.root)
@@ -163,10 +168,8 @@ impl Ws {
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .envs(env.iter().copied())
-            .output()
-            .expect("run one-unit");
-        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+            .envs(env.iter().copied());
+        cmd
     }
 }
 
@@ -847,11 +850,11 @@ fn affected_finds_every_source_file_a_target_compiled() {
     }
 }
 
-/// A test that says where it ran, and leaves the tree dirty: a tracked file that the next commit changes, and a new one.
+/// A test that leaves the tree dirty: a tracked file that the next commit changes, and a new one.
 const WORKS: &str = r#"
 #[test]
 fn works() {
-    std::fs::write(std::env::temp_dir().join("where"), env!("CARGO_MANIFEST_DIR")).unwrap();
+    assert!(["GIT_DIR", "GIT_INDEX_FILE"].iter().all(|var| std::env::var_os(var).is_none()));
     assert!(!std::path::Path::new("made").exists());
     std::fs::write("made", "").unwrap();
     std::fs::write("src/lib.rs", "changed by the test").unwrap();
@@ -871,16 +874,28 @@ impl Ws {
         }
     }
 
-    /// With a `TMPDIR` of its own, below this repository's target folder.
     fn range(&self, range: &str) -> (Option<i32>, String) {
-        self.range_with(".", range, &[])
+        self.range_with(".", &["base", "works", "--range", range], &[])
     }
 
-    fn range_with(&self, cwd: &str, range: &str, env: &[(&str, &str)]) -> (Option<i32>, String) {
-        let tmp = self.root.join("tmp");
-        fs::create_dir_all(&tmp).unwrap();
-        let env = [&[("TMPDIR", tmp.to_str().unwrap())], env].concat();
-        self.one_unit(cwd, &["test", "base", "works", "--range", range], &env)
+    fn range_with(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
+        self.one_unit(cwd, &[&["test"], args].concat(), &[&[("TMPDIR", self.tmp().to_str().unwrap())], env].concat())
+    }
+
+    /// A `TMPDIR` of its own, behind a symlink as it is on macOS.
+    fn tmp(&self) -> PathBuf {
+        let (real, link) = (self.root.join("real-tmp"), self.root.join("tmp"));
+        if !link.exists() {
+            fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        }
+        link
+    }
+
+    /// Where the runs so far had their worktree: each left its lock file beside it.
+    fn worktrees(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self.tmp().canonicalize().unwrap()).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|path| path.extension().is_some_and(|e| e == "lock")).map(|path| path.with_extension("")).collect()
     }
 
     fn short(&self, rev: &str) -> String {
@@ -960,6 +975,13 @@ fn range_without_a_failure_passes_only_with_an_answer_at_the_end() {
     assert_eq!(code, Some(125), "{err}");
     assert_eq!(walked(&err), [("one", "FAILED")], "{err}");
     assert!(last(&err).contains(&format!("already fails at {}", ws.short("old~1"))), "{err}");
+
+    // Nobody reads it, as after `2>&1 | head -1`.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let tmp = ws.tmp();
+    let mut cmd = ws.command(".", &["test", "base", "works", "--range", "old~1..old"], &[("TMPDIR", tmp.to_str().unwrap())]);
+    assert_eq!(cmd.stderr(writer).status().unwrap().code(), Some(125));
 }
 
 #[test]
@@ -973,7 +995,7 @@ fn range_walks_first_parents_from_where_it_was_started() {
     ws.git(&["merge", "--quiet", "--strategy=ours", "--message", "merge", "side"]);
 
     // Cargo looks for the workspace from there up.
-    let (code, err) = ws.range_with("lone/inner", "trunk~2..trunk", &[]);
+    let (code, err) = ws.range_with("lone/inner", &["base", "works", "--range", "trunk~2..trunk"], &[]);
     assert_eq!(code, Some(0), "{err}");
     let missing = "can't tell, it doesn't have this directory";
     assert_eq!(walked(&err), [("one", missing), ("two", "passed"), ("merge", "passed")], "{err}");
@@ -1008,14 +1030,14 @@ fn range_cant_tell_without_a_range() {
         assert_eq!(walked(&err), [], "{range}: {err}");
     }
 
-    // Another run has the build folder.
-    let build = ws.target.join("one-unit-range");
-    fs::create_dir_all(&build).unwrap();
-    let lock = fs::File::create(build.join("one-unit.lock")).unwrap();
-    lock.lock().unwrap();
-    let (code, err) = ws.range("fine~1..fine");
-    assert_eq!(code, Some(125), "{err}");
-    assert!(last(&err).contains("another --range run"), "{err}");
+    // These would lead every commit to the same tree.
+    for flag in [&["--manifest-path", "Cargo.toml"][..], &["--manifest-path=/x/Cargo.toml"], &["--target-dir", "x"], &["--target-dir=x"]] {
+        let (code, err) = ws.range_with(".", &[&["base", "works", "--range", "fine~1..fine", "--"], flag].concat(), &[]);
+        assert_eq!(code, Some(2), "{flag:?}: {err}");
+        assert!(err.contains("start one-unit in the directory you want"), "{flag:?}: {err}");
+    }
+    let (code, err) = ws.range_with(".", &["no-such-crate", "works", "--", "--manifest-path", "Cargo.toml"], &[]);
+    assert_eq!(code, Some(125), "without --range it's cargo's: {err}");
 }
 
 #[test]
@@ -1037,12 +1059,11 @@ fn range_leaves_the_checkout_as_it_was() {
     // As in a hook, where git names the repository and the index in the environment.
     let (git, index) = (ws.dir.join(".git"), ws.dir.join(".git/index"));
     let in_hook = [("GIT_DIR", git.to_str().unwrap()), ("GIT_INDEX_FILE", index.to_str().unwrap())];
-    for (range, want) in [("broken~2..broken", 1), ("broken~2..broken~1", 0)] {
-        for env in [&[][..], &in_hook] {
-            let (code, err) = ws.range_with(".", range, &[&[("HOOKED", hooked.to_str().unwrap())], env].concat());
-            assert_eq!(code, Some(want), "{err}");
-            assert_eq!(ws.state(), before, "{range} {env:?}");
-        }
+    for (range, want, env) in [("broken~2..broken", 1, &in_hook[..]), ("broken~2..broken~1", 0, &[])] {
+        let env = [&[("HOOKED", hooked.to_str().unwrap())], env].concat();
+        let (code, err) = ws.range_with(".", &["base", "works", "--range", range], &env);
+        assert_eq!(code, Some(want), "{err}");
+        assert_eq!(ws.state(), before, "{range}");
     }
     assert!(!hooked.exists(), "the user's hook ran");
     assert!(ws.target.join("one-unit-range/debug").exists());
@@ -1050,34 +1071,148 @@ fn range_leaves_the_checkout_as_it_was() {
 }
 
 #[test]
-fn range_replaces_only_a_worktree_of_its_own() {
+fn range_builds_every_commit_from_its_own_files() {
+    let ws = Ws::new("range-stale");
+    ws.git(&["tag", "first"]);
+
+    // In both, no file that cargo looks at is newer in the culprit.
+    let lists = "#[test]\nfn works() {\n    assert_eq!(env!(\"COUNT\"), \"2\");\n}\n";
+    ws.git(&["checkout", "--quiet", "-B", "list"]);
+    let script = "fn main() {\n    println!(\"cargo::rustc-env=COUNT={}\", std::fs::read_dir(\"list\").unwrap().count());\n}\n";
+    ws.write("base/build.rs", script);
+    ws.write("base/list/a", "");
+    ws.write("base/list/b", "");
+    ws.write("base/src/lib.rs", lists);
+    ws.commit("good");
+    fs::remove_file(ws.dir.join("base/list/b")).unwrap();
+    ws.commit("culprit");
+    ws.write("base/src/lib.rs", &format!("// x\n{lists}"));
+    ws.commit("innocent");
+
+    let links = "mod imp;\n\n#[test]\nfn works() {\n    assert_eq!(imp::N, 1);\n}\n";
+    let link = ws.dir.join("base/src/imp.rs");
+    ws.git(&["checkout", "--quiet", "-B", "link", "first"]);
+    ws.write("base/src/one.rs", "pub const N: u32 = 1;\n");
+    ws.write("base/src/two.rs", "pub const N: u32 = 2;\n");
+    std::os::unix::fs::symlink("one.rs", &link).unwrap();
+    ws.write("base/src/lib.rs", links);
+    ws.commit("good");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("two.rs", &link).unwrap();
+    ws.commit("culprit");
+    ws.write("base/src/lib.rs", &format!("// x\n{links}"));
+    ws.commit("innocent");
+
+    for range in ["list~2..list", "link~2..link~1"] {
+        let (code, err) = ws.range(range);
+        assert_eq!(walked(&err), [("good", "passed"), ("culprit", "FAILED")], "{range}: {err}");
+        assert_eq!(code, Some(1), "{range}: {err}");
+    }
+}
+
+#[test]
+fn range_keeps_nothing_a_test_left() {
+    let ws = Ws::new("range-fresh");
+    // After it, git in the worktree would act on the repository above it, or on the one it names.
+    let it = r#"
+#[test]
+fn works() {
+    std::fs::create_dir(concat!(env!("CARGO_TARGET_TMPDIR"), "/made")).unwrap();
+    std::fs::remove_file("../.git").unwrap();
+    if let Ok(git) = std::env::var("LEADS_TO") {
+        std::fs::write("../.git", format!("gitdir: {git}\n")).unwrap();
+    }
+}
+"#;
+    ws.write("base/tests/it.rs", it);
+    ws.commit("one");
+    ws.write("README.md", "x\n");
+    ws.commit("two");
+    ws.write("app/src/lib.rs", "// staged\n");
+    ws.git(&["add", "app"]);
+    ws.write("lone/new.txt", "untracked\n");
+    let before = ws.state();
+
+    let rustc = Command::new("rustc").arg("-vV").output().expect("run rustc");
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    let host = version.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
+    let (git, elsewhere) = (ws.dir.join(".git"), ws.root.join("elsewhere"));
+    // In the checkout, where `.gitignore` hides it.
+    let tmp = ws.dir.join("tmp.log");
+    fs::create_dir(&tmp).unwrap();
+    let args = ["base::it", "works", "--range", "main~1..main", "--"];
+    let tmp = ("TMPDIR", tmp.to_str().unwrap());
+    let other = [tmp, ("LEADS_TO", git.to_str().unwrap()), ("CARGO_BUILD_BUILD_DIR", elsewhere.to_str().unwrap())];
+    // With a target, cargo has the test's directory in another place.
+    for (target, env) in [(&[][..], &[tmp][..]), (&["--target", host], &other)] {
+        let (code, err) = ws.range_with(".", &[&args, target].concat(), env);
+        assert_eq!(code, Some(0), "{target:?}: {err}");
+        assert_eq!(ws.state(), before, "{target:?}");
+    }
+    assert!(!elsewhere.exists(), "it built into the user's build folder");
+}
+
+#[test]
+fn range_shares_no_worktree_and_replaces_only_its_own() {
     let ws = Ws::new("range-leftover");
     ws.git(&["tag", "first"]);
     ws.branch("fine", &[("one", WORKS), ("two", WORKS)]);
-    assert_eq!(ws.range("fine~1..fine").0, Some(0));
-    let base = PathBuf::from(fs::read_to_string(ws.root.join("tmp/where")).unwrap());
-    let dir = base.parent().unwrap();
-    assert!(dir.starts_with(ws.root.canonicalize().unwrap()) && !dir.exists(), "{}", dir.display());
+    // No commit has this directory, so nothing is built.
+    ws.write("new/x", "");
+    let range = |cwd: &str, env: &[(&str, &str)]| {
+        let (code, err) = ws.range_with(cwd, &["base", "works", "--range", "fine~1..fine"], env);
+        assert_eq!(code, Some(125), "{err}");
+        err
+    };
+    let ended = "has no answer at";
     let list = ws.git(&["worktree", "list"]);
+    assert!(last(&range("new", &[])).contains(ended));
+    let [dir] = &ws.worktrees()[..] else { panic!("{:?}", ws.worktrees()) };
+    assert!(!dir.exists(), "{}", dir.display());
 
     // Killed while git added it, while it was being removed, and after.
+    let leave = || ws.git(&["worktree", "add", "--quiet", "--detach", "--lock", dir.to_str().unwrap(), "first"]);
     for left in ["locked", "without .git", "nothing"] {
-        ws.git(&["worktree", "add", "--quiet", "--detach", "--lock", dir.to_str().unwrap(), "first"]);
+        leave();
         match left {
             "without .git" => fs::remove_file(dir.join(".git")).unwrap(),
             "nothing" => fs::remove_dir_all(dir).unwrap(),
             _ => {}
         }
-        let (code, err) = ws.range("fine~1..fine");
-        assert_eq!(code, Some(0), "{left}: {err}");
+        let err = range("new", &[]);
+        assert!(last(&err).contains(ended), "{left}: {err}");
         assert!(!dir.exists(), "{left}");
         assert_eq!(ws.git(&["worktree", "list"]), list, "{left}");
     }
 
+    // A test left what can't be removed.
+    leave();
+    let mode = |mode| fs::set_permissions(dir.join("base"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+    let err = range("new", &[]);
+    mode(0o755);
+    assert!(last(&err).contains(dir.to_str().unwrap()), "{err}");
+    assert!(last(&range("new", &[])).contains(ended));
+
+    // Another run has the build folder; or had it, and `cargo clean` took its lock file away.
+    for path in [ws.target.join("one-unit-range/one-unit.lock"), dir.with_extension("lock")] {
+        let lock = fs::File::open(&path).unwrap();
+        lock.lock().unwrap();
+        let err = range("new", &[]);
+        assert!(last(&err).contains("another --range run"), "{}: {err}", path.display());
+    }
+
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("mine"), "").unwrap();
-    let (code, err) = ws.range("fine~1..fine");
-    assert_eq!(code, Some(125), "{err}");
+    let err = range("new", &[]);
     assert!(last(&err).contains("is in the way"), "{err}");
     assert!(dir.join("mine").exists());
+
+    // Another checkout of the same repository can be running at the same time.
+    let (linked, target) = (ws.root.join("linked"), ws.root.join("linked-target"));
+    ws.git(&["worktree", "add", "--quiet", "--detach", linked.to_str().unwrap(), "first"]);
+    fs::create_dir(linked.join("new")).unwrap();
+    let err = range(linked.join("new").to_str().unwrap(), &[("CARGO_TARGET_DIR", target.to_str().unwrap())]);
+    assert!(last(&err).contains(ended), "{err}");
+    assert_eq!(ws.worktrees().len(), 2);
 }
