@@ -90,7 +90,8 @@ enum Cmd {
         /// working tree.
         base: String,
         /// A file, or everything under a directory, that can't affect any crate: a path from the git
-        /// top level, in no crate, in one cargo doesn't load, or of a source file nothing compiles. Repeatable.
+        /// top level, in no crate, in one cargo doesn't load, or of a source file nothing compiles. Repeatable. Adds to
+        /// `ignore` in the root `Cargo.toml`, see the README.
         #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ignore: Vec<String>,
         /// Turn on every feature of every crate, for the graph, clippy and the tests.
@@ -448,18 +449,22 @@ fn recheck(
 fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
-    let workspace = repo::workspace(all_features)?;
+    let workspace = repo::workspace(&top, all_features)?;
     let (root, nodes) = (&workspace.root, &workspace.nodes);
     let merge_base = repo::merge_base(&top, base)?;
     let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
     let what = format!("affected {base}{}", if all_features { " --all-features" } else { "" });
 
-    let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
+    let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
     let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
-    let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &ignore);
+    let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
     let shown =
         |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
+    if !lists.edited.is_empty() {
+        let manifests = shown(&lists.edited.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        say(&format!("this change edits the list in {manifests}, so it excuses no file yet"));
+    }
     if !plan.outside.is_empty() {
         eprintln!("one-unit: not in any crate: {}", shown(&plan.outside.iter().map(PathBuf::as_path).collect::<Vec<_>>()));
     }
@@ -519,15 +524,14 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             Err(e) => blind = Some(format!("{e:#}")),
         }
     }
-    anyhow::ensure!(
-        !ran.is_empty(),
-        "can't tell, no changed file belongs to a crate{}",
-        if plan.workspace_wide.is_empty() {
-            String::new()
-        } else {
-            format!(" (workspace-wide: {})", shown(&plan.workspace_wide.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
-        }
-    );
+    if ran.is_empty() {
+        let wide: Vec<_> = plan.workspace_wide.iter().map(PathBuf::as_path).collect();
+        let is_ignored = |f: &&Path| !wide.contains(f) && lists.ignore.iter().any(|i| f.starts_with(i));
+        let ignored: Vec<_> = files.iter().map(PathBuf::as_path).filter(is_ignored).collect();
+        let why = [("workspace-wide", wide), ("ignored", ignored)].into_iter().filter(|(_, files)| !files.is_empty());
+        let why = why.map(|(what, files)| format!(" ({what}: {})", shown(&files))).collect::<Vec<_>>().concat();
+        anyhow::bail!("can't tell, no changed file belongs to a crate{why}");
+    }
     let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();

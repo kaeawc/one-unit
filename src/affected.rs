@@ -77,6 +77,27 @@ impl Narrowed {
     }
 }
 
+/// The lists in `Cargo.toml`, and `--ignore`. Every path is absolute and canonical on its directories, and stands for all that
+/// is below it.
+#[derive(Debug, Default)]
+pub(crate) struct Lists {
+    /// What can't affect any crate.
+    pub(crate) ignore: Vec<PathBuf>,
+    /// What the tests or the build of a package read.
+    pub(crate) reads: Vec<Read>,
+    /// The manifests with a list that this change edits.
+    pub(crate) edited: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Read {
+    pub(crate) path: PathBuf,
+    /// Index of the node that reads it.
+    pub(crate) by: usize,
+    /// Whether this change edits the list. Then nobody has vouched yet that no other crate reads it.
+    pub(crate) edited: bool,
+}
+
 /// What a change touches. Each list is sorted and has no duplicates.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -112,17 +133,10 @@ impl Plan {
 /// Files that configure cargo, rustup or clippy for the directory they are in.
 const CONFIG: [&str; 4] = ["rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml"];
 
-/// `root`, and every path in `changed` and `ignore`, is absolute and canonical on its directories.
+/// `root`, and every path in `changed`, is absolute and canonical on its directories.
 /// A path that is a directory (a submodule, an embedded repository) touches every package below it.
 /// `manifests` are the directories above a changed path that hold a `Cargo.toml`.
-pub(crate) fn plan(
-    root: &Path,
-    nodes: &[Node],
-    changed: &[PathBuf],
-    narrowed: &Narrowed,
-    manifests: &[PathBuf],
-    ignore: &[PathBuf],
-) -> Plan {
+pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &Narrowed, manifests: &[PathBuf], lists: &Lists) -> Plan {
     let mut touched = BTreeSet::new();
     let (mut wide, mut path_crates, mut outside) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut unloaded, mut sources) = (BTreeSet::new(), BTreeSet::new());
@@ -133,15 +147,26 @@ pub(crate) fn plan(
             wide.insert(path.clone());
         }
         let mut hit: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dir.as_ref().is_some_and(|d| d.starts_with(path))).collect();
-        let ignored = ignore.iter().any(|i| path.starts_with(i));
-        if let Some(o) = owner(nodes, path) {
+        let ignored = lists.ignore.iter().any(|i| path.starts_with(i));
+        let own = owner(nodes, path);
+        // In a crate that cargo didn't load. The tests of another may use it, as a fixture, but no step compiles it.
+        let around = own.and_then(|o| nodes[o].dir.as_deref()).unwrap_or(root);
+        let inner = manifests.iter().any(|m| path.starts_with(m) && !around.starts_with(m));
+        if let Some(o) = own {
             hit.push(o);
-            // The owner's tests may use such a crate, as a fixture, but no step compiles it.
-            let inner = |m: &PathBuf| path.starts_with(m) && nodes[o].dir.as_ref().is_some_and(|d| m != d && m.starts_with(d));
-            if !ignored && manifests.iter().any(inner) {
+            if !ignored && inner {
                 unloaded.insert(path.clone());
             } else if !ignored && nodes[o].member && path.extension().is_some_and(|e| e == "rs") {
                 sources.insert(path.clone());
+            }
+        }
+        let mut covered = !hit.is_empty();
+        for read in &lists.reads {
+            let whole = path.starts_with(&read.path);
+            // Git names only the directory of a submodule, so a file that nobody reads can have changed in it too.
+            if whole || read.path.starts_with(path) {
+                hit.push(read.by);
+                covered |= whole && !read.edited && !inner;
             }
         }
         for &i in &hit {
@@ -150,7 +175,7 @@ pub(crate) fn plan(
                 path_crates.insert(path.clone());
             }
         }
-        if hit.is_empty() && !is_wide && !ignored {
+        if !covered && !is_wide && !ignored {
             outside.insert(path.clone());
         }
     }
@@ -273,7 +298,17 @@ mod tests {
         // Every package by path has a manifest, and so does `fuzz`, which is no node.
         let mut manifests: Vec<PathBuf> = nodes.iter().filter_map(|n| n.dir.clone()).collect();
         manifests.push(Path::new("/w/fuzz").into());
-        plan(Path::new("/w"), nodes, &all(files), &Narrowed::default(), &manifests, &all(ignore))
+        let lists = Lists { ignore: all(ignore), ..Lists::default() };
+        plan(Path::new("/w"), nodes, &all(files), &Narrowed::default(), &manifests, &lists)
+    }
+
+    /// The plan when `reads` says which node reads what, and nothing is ignored.
+    fn plan_reading(nodes: &[Node], files: &[&str], reads: &[(usize, &str)], edited: bool) -> Plan {
+        let abs = |f: &str| Path::new("/w").join(f);
+        let reads = reads.iter().map(|&(by, path)| Read { path: abs(path), by, edited }).collect();
+        let files: Vec<_> = files.iter().map(|f| abs(f)).collect();
+        let manifests = ["", "fuzz", "a"].map(abs);
+        plan(Path::new("/w"), nodes, &files, &Narrowed::default(), &manifests, &Lists { reads, ..Lists::default() })
     }
 
     /// The plan when `Cargo.lock` is the only changed file and differs by these packages.
@@ -283,7 +318,7 @@ mod tests {
         let path = PathBuf::from("/w/Cargo.lock");
         let mut narrowed = Narrowed::default();
         narrowed.lock(nodes, path.clone(), Some(&packages.iter().map(locked).collect::<Vec<_>>()));
-        plan(Path::new("/w"), nodes, &[path], &narrowed, &[], &[])
+        plan(Path::new("/w"), nodes, &[path], &narrowed, &[], &Lists::default())
     }
 
     fn names(plan: &Plan) -> (Vec<&str>, Vec<&str>) {
@@ -515,14 +550,14 @@ mod tests {
             narrowed.manifest(&nodes, "/w/Cargo.toml".into(), Some(&BTreeSet::from([key.to_owned()])));
             narrowed
         };
-        let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds("dep-key"), &[], &[]);
+        let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds("dep-key"), &[], &Lists::default());
         assert_eq!(names(&p), (vec!["lists", "off", "through"], vec![]));
         assert_eq!(p.unchecked().len(), 0);
         // By its key, not its name.
         assert_eq!(seeds("dep").seeds.len(), 0);
 
         for (key, changed) in [("gone-key", &["off"][..]), ("dep-2", &["lists", "off", "through"])] {
-            let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds(key), &[], &[]);
+            let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds(key), &[], &Lists::default());
             assert_eq!(names(&p).0, changed, "{key}");
             assert_eq!(p.unchecked(), [Path::new("/w/Cargo.toml")], "{key}");
         }
@@ -543,6 +578,36 @@ mod tests {
         assert_eq!(files(&p.outside), ["README.md", "docsy.md"]);
         let p = plan_ignoring(&nodes, &["Cargo.toml"], &["Cargo.toml"]);
         assert_eq!(p.unchecked().len(), 1, "a workspace-wide file is not ignorable");
+    }
+
+    #[test]
+    fn what_a_crate_reads_counts_as_its_own() {
+        let nodes = graph(&[
+            ("a", Some("a"), true, &[]),
+            ("uses-a", Some("uses-a"), true, &[("a", false)]),
+            ("b", Some("b"), true, &[]),
+            ("mid", Some("vendor/mid"), false, &[]),
+        ]);
+        let p = plan_reading(&nodes, &["data/sub/x.json", "database"], &[(0, "data"), (2, "data/sub/x.json")], false);
+        assert_eq!(names(&p), (vec!["a", "b"], vec!["uses-a"]));
+        assert_eq!(files(&p.outside), ["database"]);
+        // In another member: both run, and what the file needs there stays.
+        let p = plan_reading(&nodes, &["b/src/x.rs"], &[(0, "b/src")], false);
+        assert_eq!((names(&p).0, files(&p.sources)), (vec!["a", "b"], vec!["b/src/x.rs"]));
+        // A submodule is named whole, and only a part of it is read.
+        let p = plan_reading(&nodes, &["sub"], &[(0, "sub/data")], false);
+        assert_eq!((names(&p).0, files(&p.outside)), (vec!["a"], vec!["sub"]));
+        // Another crate that cargo didn't load: reading it isn't checking it.
+        let p = plan_reading(&nodes, &["fuzz/src/lib.rs", "x"], &[(0, "")], false);
+        assert_eq!((names(&p).0, files(&p.outside)), (vec!["a"], vec!["fuzz/src/lib.rs"]));
+        // What can break any crate still can.
+        let p = plan_reading(&nodes, &["Cargo.lock"], &[(0, "Cargo.lock")], false);
+        assert_eq!((names(&p).0, p.unchecked().len()), (vec!["a"], 1));
+        // Nothing runs the tests of `mid`.
+        assert_eq!(files(&plan_reading(&nodes, &["data/x"], &[(3, "data")], false).path_crates), ["data/x"]);
+        // A list that is new with this change runs its crate and excuses nothing.
+        let p = plan_reading(&nodes, &["data/x"], &[(0, "data")], true);
+        assert_eq!((names(&p).0, files(&p.outside)), (vec!["a"], vec!["data/x"]));
     }
 
     /// What `cargo tree` says: each package with its features.

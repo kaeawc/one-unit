@@ -141,17 +141,24 @@ pub(crate) fn changed_workspace_deps(old: &str, new: &str) -> Option<BTreeSet<St
     Some(old.keys().chain(new.keys()).filter(|key| old.get(*key) != new.get(*key)).map(|key| (*key).to_owned()).collect())
 }
 
+/// Whether the table `[<of>.metadata.one-unit]` is there in both and the same. Written in another form, it counts as different.
+pub(crate) fn same_lists(old: &str, new: &str, of: &str) -> bool {
+    let header = format!("[{of}.metadata.one-unit]");
+    let table = |text| -> Option<Lines<'_>> {
+        let mut lines = plain_lines(text)?.skip_while(|line| line.trim() != header);
+        lines.next()?;
+        Some(lines.take_while(|line| !line.trim_start().starts_with('[')).collect())
+    };
+    table(old).is_some_and(|old| Some(old) == table(new))
+}
+
 /// The lines of every other section, and the lines of each workspace dependency by its key.
 fn workspace_deps(text: &str) -> Option<(Lines<'_>, BTreeMap<&str, Lines<'_>>)> {
-    // A multi-line string can hold anything, a header too.
-    if text.contains("\"\"\"") || text.contains("'''") {
-        return None;
-    }
     let (mut rest, mut entries, mut headers) = (Vec::new(), BTreeMap::<_, Lines>::new(), BTreeSet::new());
     let mut in_table = false;
     let mut key = None;
     let mut depth = 0;
-    for line in lines(text)? {
+    for line in plain_lines(text)? {
         let bare = line.trim();
         let continues = depth > 0;
         depth = nesting(line, depth)?;
@@ -208,6 +215,11 @@ fn nesting(line: &str, mut depth: usize) -> Option<usize> {
         }
     }
     Some(depth)
+}
+
+/// `None` if there is a multi-line string, which can hold anything, a header too.
+fn plain_lines(text: &str) -> Option<impl Iterator<Item = &str>> {
+    (!text.contains("\"\"\"") && !text.contains("'''")).then(|| lines(text))?
 }
 
 /// Every line but the blank ones and the comments. `None` for line ends that aren't `\n`.
@@ -400,6 +412,25 @@ log = { path = "log" }
         ] {
             assert_eq!(edited(from, to), None, "{from:?} -> {to:?}");
         }
+    }
+
+    #[test]
+    fn a_list_is_the_same_only_if_all_of_its_table_is() {
+        const LIST: &str = "[package]\nname = \"a\"\n[package.metadata.one-unit]\nreads = [\n \"../x\",\n]\n[lints]\nworkspace = true\n";
+        for (from, to, same) in [
+            ("\"a\"", "\"b\"", true),
+            ("[lints]\n", "\n# x\n[features]\nx = []\n[lints]\n", true),
+            (" \"../x\",\n", " \"../x\",\n \"../y\",\n", false),
+            ("../x", "..", false),
+            // Forms that aren't read here.
+            ("[package.metadata.one-unit]\n", "[package.metadata]\none-unit.", false),
+            ("\"a\"", "\"a\"\ndescription = '''a'''", false),
+        ] {
+            assert!(LIST.contains(from), "{from}");
+            let other = LIST.replace(from, to);
+            assert_eq!((same_lists(LIST, &other, "package"), same_lists(&other, LIST, "package")), (same, same), "{from:?} -> {to:?}");
+        }
+        assert!(!same_lists(LIST, LIST, "workspace"));
     }
 
     #[test]
