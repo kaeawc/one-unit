@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::deps::Locked;
+use crate::deps::{self, Features, Locked};
 
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,36 +155,12 @@ pub(crate) fn plan(
         }
     }
 
-    let mut users = vec![Vec::new(); nodes.len()];
-    for (user, node) in nodes.iter().enumerate() {
-        for dep in &node.deps {
-            users[dep.to].push((user, dep.dev));
-        }
-    }
-    // Users of these packages, and of those. A dev edge adds the user but is not followed.
-    let users_of = |used: &BTreeSet<usize>| {
-        let mut expanded = used.clone();
-        let mut queue: Vec<usize> = used.iter().copied().collect();
-        let mut found = BTreeSet::new();
-        while let Some(used) = queue.pop() {
-            for &(user, dev) in &users[used] {
-                found.insert(user);
-                if !dev && expanded.insert(user) {
-                    queue.push(user);
-                }
-            }
-        }
-        found
-    };
-    touched.extend((&narrowed.seeds | &users_of(&narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
-    let dependents = &users_of(&touched) - &touched;
+    touched.extend((&narrowed.seeds | &users_of(nodes, &narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
+    let dependents = &users_of(nodes, &touched) - &touched;
 
-    let members = |set: BTreeSet<usize>| -> Vec<Krate> {
-        set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect::<BTreeSet<_>>().into_iter().collect()
-    };
     Plan {
-        changed: members(touched),
-        dependents: members(dependents),
+        changed: members(nodes, touched).into_iter().collect(),
+        dependents: members(nodes, dependents).into_iter().collect(),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
         unloaded: unloaded.into_iter().collect(),
@@ -192,6 +168,44 @@ pub(crate) fn plan(
         sources: sources.into_iter().collect(),
         members: nodes.iter().filter(|n| n.member).count(),
     }
+}
+
+/// Users of these packages, and of those. A dev edge adds the user but is not followed.
+fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut users = vec![Vec::new(); nodes.len()];
+    for (user, node) in nodes.iter().enumerate() {
+        for dep in &node.deps {
+            users[dep.to].push((user, dep.dev));
+        }
+    }
+    let mut expanded = used.clone();
+    let mut queue: Vec<usize> = used.iter().copied().collect();
+    let mut found = BTreeSet::new();
+    while let Some(used) = queue.pop() {
+        for &(user, dev) in &users[used] {
+            found.insert(user);
+            if !dev && expanded.insert(user) {
+                queue.push(user);
+            }
+        }
+    }
+    found
+}
+
+fn members(nodes: &[Node], set: BTreeSet<usize>) -> BTreeSet<Krate> {
+    set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect()
+}
+
+/// The packages that are in both and have other features in one. By index.
+pub(crate) fn refeatured(nodes: &[Node], one: &Features, other: &Features) -> BTreeSet<usize> {
+    let keys: Vec<_> = one.iter().filter(|(key, features)| other.get(*key).is_some_and(|f| f != *features)).map(|(key, _)| key).collect();
+    let is = |n: &Node| keys.iter().any(|key| deps::is_key(key, &n.krate.name, &n.version, n.dir.is_some()));
+    (0..nodes.len()).filter(|&i| is(&nodes[i])).collect()
+}
+
+/// The members that use one of these packages, or are one. Whoever asks for a feature of a package is among them.
+pub(crate) fn who_uses(nodes: &[Node], packages: &BTreeSet<usize>) -> BTreeSet<Krate> {
+    members(nodes, packages | &users_of(nodes, packages))
 }
 
 /// The package whose directory is the deepest one containing `path`.
@@ -529,5 +543,29 @@ mod tests {
         assert_eq!(files(&p.outside), ["README.md", "docsy.md"]);
         let p = plan_ignoring(&nodes, &["Cargo.toml"], &["Cargo.toml"]);
         assert_eq!(p.unchecked().len(), 1, "a workspace-wide file is not ignorable");
+    }
+
+    /// What `cargo tree` says: each package with its features.
+    fn features(of: &[(&str, &str)]) -> Features {
+        of.iter().map(|&(name, features)| (format!("{name} v0.0.0"), features.to_owned())).collect()
+    }
+
+    #[test]
+    fn who_uses_a_package_whose_features_changed_is_found() {
+        let nodes = graph(&[
+            ("serde", None, false, &[]),
+            ("log", None, false, &[]),
+            ("a", Some("a"), true, &[("serde", false)]),
+            ("b", Some("b"), true, &[("serde", false)]),
+            ("user", Some("user"), true, &[("b", false)]),
+            ("lone", Some("lone"), true, &[("log", false)]),
+            ("tests", Some("tests"), true, &[("serde", true)]),
+        ]);
+        let now = features(&[("serde", "std"), ("log", ""), ("new", "x")]);
+        let refeatured = refeatured(&nodes, &now, &features(&[("serde", "derive,std"), ("log", ""), ("gone", "x")]));
+        assert_eq!(refeatured, BTreeSet::from([0]));
+        assert_eq!(strs(&Vec::from_iter(who_uses(&nodes, &refeatured))), ["a", "b", "tests", "user"]);
+        assert_eq!(strs(&Vec::from_iter(who_uses(&nodes, &BTreeSet::from([3])))), ["b", "user"]);
+        assert!(who_uses(&nodes, &BTreeSet::new()).is_empty());
     }
 }
