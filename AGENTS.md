@@ -4,7 +4,8 @@ Runs one test, or lints one crate, and says whether it passed.
 
 ## Map
 
-- `src/unit.rs`: what to run (`Unit`), and the verdict from the test harness's output (`Tally`). No I/O.
+- `src/unit.rs`: what to run (`Unit`, a list of tests), and the verdict from the test harness's output (`Tally`). No I/O.
+- `src/list.rs`: runs the tests of a list, one process for each unit, and tries again alone what failed with others.
 - `src/affected.rs`: which crates a change touches, and their dependents. No I/O.
 - `src/deps.rs`: which packages a change to `Cargo.lock` or the root `Cargo.toml` is about. No I/O.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.

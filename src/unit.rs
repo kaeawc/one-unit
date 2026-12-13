@@ -1,16 +1,17 @@
 //! What to run, and what the test harness said about it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
 /// One test binary, written the way nextest writes it in its output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Unit {
     package: String,
     target: Target,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
     Lib,
     Test(String),
@@ -66,6 +67,25 @@ impl fmt::Display for Unit {
     }
 }
 
+/// The tests to run in each unit's process, each once.
+pub(crate) type Tests = BTreeMap<Unit, BTreeSet<String>>;
+
+/// Reads a list of tests, one a line, as `cargo nextest list -T oneline` prints them: `unit name`.
+pub(crate) fn read_list(list: &str) -> Result<Tests, String> {
+    let mut tests = Tests::new();
+    for (i, line) in list.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+        let wrong = |why: &str| format!("line {}, `{line}`: {why}", i + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [unit, name] = words[..] else { return Err(wrong("want `unit name`")) };
+        if name.starts_with('-') {
+            // The harness would read it as a flag.
+            return Err(wrong("no test's name starts with `-`"));
+        }
+        tests.entry(unit.parse().map_err(|e: String| wrong(&e))?).or_default().insert(name.into());
+    }
+    Ok(tests)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Passed,
@@ -102,9 +122,18 @@ impl fmt::Display for Verdict {
 pub(crate) struct Tally {
     started: Option<u32>,
     result: Option<(u32, u32)>,
+    /// The end of each `test <name> ... <end>` line. It tells which test to look at again and what to say of it, and
+    /// is never the verdict: a test can print such a line, or print something in the middle of one.
+    ends: BTreeMap<String, String>,
 }
 
 impl Tally {
+    pub(crate) fn of(stdout: &[u8]) -> Self {
+        let mut tally = Self::default();
+        stdout.split(|b| *b == b'\n').for_each(|line| tally.read(&String::from_utf8_lossy(line)));
+        tally
+    }
+
     pub(crate) fn read(&mut self, line: &str) {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("running ") {
@@ -121,14 +150,36 @@ impl Tally {
             if let (Some(passed), Some(failed)) = (count(" passed;"), count(" failed;")) {
                 self.result = Some((passed, failed));
             }
+        } else if let Some((name, end)) = line.strip_prefix("test ").and_then(|rest| rest.split_once(" ... ")) {
+            let name = name.strip_suffix(" - should panic").unwrap_or(name);
+            self.ends.insert(name.into(), end.into());
         }
     }
 
-    pub(crate) fn verdict(&self, cargo_ok: bool) -> Verdict {
+    /// What it said of one test: `ok`, `FAILED`, or `ignored` and perhaps why.
+    pub(crate) fn end(&self, name: &str) -> Option<&str> {
+        self.ends.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// It got to its last line.
+    pub(crate) fn finished(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// The answer for `asked` different names in one process.
+    pub(crate) fn verdict(&self, cargo_ok: bool, asked: usize) -> Verdict {
+        let all = |n: u32| usize::try_from(n) == Ok(asked);
         match (self.started, self.result) {
+            (Some(started), Some((passed, 0))) if asked > 1 && cargo_ok && !(all(started) && all(passed)) => {
+                Verdict::Unknown("not every test ran")
+            }
             (None, _) => Verdict::Unknown("the test didn't build or its target doesn't exist"),
             (Some(0), _) => Verdict::NoTest,
-            (Some(_), Some((0, 0))) => Verdict::Unknown("the test is ignored"),
+            (Some(_), Some((0, 0))) if asked == 1 => Verdict::Unknown("the test is ignored"),
             (Some(_), Some((_, 0))) if cargo_ok => Verdict::Passed,
             // A failure, or the process died before it could report one.
             (Some(_), _) => Verdict::Failed,
@@ -145,9 +196,7 @@ mod tests {
     }
 
     fn verdict(output: &str, cargo_ok: bool) -> Verdict {
-        let mut tally = Tally::default();
-        output.lines().for_each(|l| tally.read(l));
-        tally.verdict(cargo_ok)
+        Tally::of(output.as_bytes()).verdict(cargo_ok, 1)
     }
 
     #[test]
@@ -191,5 +240,41 @@ mod tests {
         assert_eq!(verdict("running 1 test", false), Verdict::Failed);
         let passed_then_crashed = "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored";
         assert_eq!(verdict(passed_then_crashed, false), Verdict::Failed);
+    }
+
+    #[test]
+    fn several_pass_only_when_each_of_them_started_and_passed() {
+        let verdict = |started: u32, passed: u32, failed: u32, cargo_ok: bool| {
+            let out = format!("running {started} tests\ntest result: ok. {passed} passed; {failed} failed; 0 ignored");
+            Tally::of(out.as_bytes()).verdict(cargo_ok, 3)
+        };
+        assert_eq!(verdict(3, 3, 0, true), Verdict::Passed);
+        for (started, passed) in [(2, 2), (0, 0), (3, 2), (3, 0), (4, 4), (4, 3)] {
+            assert_eq!(verdict(started, passed, 0, true).code(), 125, "{started} started, {passed} passed");
+        }
+        assert_eq!(verdict(3, 2, 1, false), Verdict::Failed);
+        assert_eq!(verdict(2, 1, 1, false), Verdict::Failed, "a failure beats a name that matched nothing");
+        assert_eq!(verdict(3, 3, 0, false), Verdict::Failed, "it died after its last test");
+        assert_eq!(Tally::of(b"running 3 tests\ntest a ... ok").verdict(true, 3), Verdict::Failed, "it left early");
+        assert_eq!(Tally::of(b"").verdict(false, 3).code(), 125);
+    }
+
+    #[test]
+    fn a_tests_own_line_says_how_it_ended() {
+        let tally = Tally::of(b"test a::b ... ok\ntest c - should panic ... FAILED\ntest d ... ignored, slow\ntest e has been running");
+        assert_eq!(["a::b", "c", "d", "e"].map(|name| tally.end(name)), [Some("ok"), Some("FAILED"), Some("ignored, slow"), None]);
+    }
+
+    #[test]
+    fn a_list_names_each_test_once() {
+        let list = "rb::e2e serves\n\n  rb-core a::b \r\nrb-core a::b\nrb-core c\n";
+        let tests = read_list(list).unwrap();
+        let read: Vec<_> = tests.iter().map(|(unit, names)| (unit.to_string(), names.iter().map(String::as_str).collect())).collect();
+        assert_eq!(read, [("rb::e2e".into(), vec!["serves"]), ("rb-core".into(), vec!["a::b", "c"])]);
+        assert!(read_list(" \n\n").unwrap().is_empty());
+        for line in ["rb-core", "rb-core a b", "--all a", "rb-core --ignored"] {
+            let err = read_list(&format!("rb-core a\n\n{line}\n")).unwrap_err();
+            assert!(err.starts_with(&format!("line 3, `{line}`: ")), "{err}");
+        }
     }
 }
