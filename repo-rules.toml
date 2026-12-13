@@ -1,0 +1,17 @@
+# Checked by repo-rules in CI: values that must match across files.
+
+[[agree]]
+id = "msrv"
+why = "clippy must lint for the Rust version we promise"
+at = [
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+[[agree]]
+id = "pinned-install"
+why = "the install the README shows is the version this commit releases"
+at = [
+    { file = "Cargo.toml", pattern = '^version = "(.+)"' },
+    { file = "README.md", pattern = 'tool: one-unit@(\S+)' },
+]
