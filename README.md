@@ -187,7 +187,9 @@ again.
 
 The old features come from `cargo tree` on a copy of the merge base in the temporary directory, which is mostly links to
 your checkout. When it needs packages that this machine doesn't have, such as the old version after a bump, cargo downloads
-them. If it still can't be read, because the merge base doesn't load or there is no network, a pass is 125.
+them. This changes nothing in your checkout but `target`. If it still can't be read, because the merge base doesn't load, there is
+no network or the lockfile isn't beside the root manifest (`resolver.lockfile-path`), a pass is 125. So it is after a bump of a
+vendored crate, as your checkout no longer has the old version.
 
 It is a fast check before CI, not a replacement for it.
 
@@ -252,7 +254,8 @@ git bisect run one-unit test rb::e2e serves_http
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
   So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
   there while a feature is off. The features it compares are those of a build with tests. What breaks only in one without
-  them, because a dev-dependency asked for the feature, isn't noticed.
+  them, because a dev-dependency asked for the feature, isn't noticed. Nor is a member that a changed feature breaks only
+  together with a feature that a crate outside those steps asks for.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,

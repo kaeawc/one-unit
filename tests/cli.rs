@@ -1,5 +1,6 @@
 //! Runs the built binary on `tests/fixture`, and in git repositories made under `CARGO_TARGET_TMPDIR`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,6 +85,8 @@ struct Ws {
     /// Where the workspace is, below `dir`.
     sub: &'static str,
     target: PathBuf,
+    /// Whether `affected` has to leave every file as it was.
+    untouched: bool,
 }
 
 impl Ws {
@@ -95,7 +98,7 @@ impl Ws {
     fn below(name: &str, sub: &'static str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("affected").join(name);
         drop(fs::remove_dir_all(&root));
-        let ws = Self { dir: root.join("ws"), target: root.join("target"), sub, root };
+        let ws = Self { dir: root.join("ws"), target: root.join("target"), sub, root, untouched: false };
         let manifest = |name: &str, deps: &str| {
             format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")
         };
@@ -177,7 +180,46 @@ impl Ws {
     }
 
     fn affected_with(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
-        self.one_unit(cwd, &[&["affected"], args].concat(), env)
+        let args = [&["affected"], args].concat();
+        if !self.untouched {
+            return self.one_unit(cwd, &args, env);
+        }
+        // Cargo brings the checkout's own lockfile up to date first, as any command of it does.
+        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cargo.args(["metadata", "--format-version", "1"]).current_dir(self.dir.join(cwd)).env("CARGO_HOME", self.root.join("cargo-home"));
+        cargo.output().expect("run cargo");
+        let before = self.files();
+        let answer = self.one_unit(cwd, &args, env);
+        let after = self.files();
+        let changed: Vec<_> = before.iter().filter(|(path, text)| after.get(*path) != Some(text)).map(|(path, _)| path).collect();
+        let new: Vec<_> = after.keys().filter(|path| !before.contains_key(*path)).collect();
+        assert!(changed.is_empty() && new.is_empty(), "changed or gone: {changed:?}, new: {new:?}\n{}", answer.1);
+        answer
+    }
+
+    /// Every file of the checkout and around it, with its content, and what git says about them. Not what a build writes, nor
+    /// what the tests do.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::from([("git status".into(), self.git(&["status", "--porcelain"]).into_bytes())]);
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let (path, name) = entry.map(|e| (e.path(), e.file_name())).unwrap();
+                if [".git", "cargo-home", "target", "target-all", "temp", "calls", "ran"].iter().any(|not| name == *not) {
+                    continue;
+                }
+                let content = if path.is_symlink() {
+                    fs::read_link(&path).unwrap().into_os_string().into_encoded_bytes()
+                } else if path.is_dir() {
+                    dirs.push(path.clone());
+                    Vec::new()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                files.insert(path, content);
+            }
+        }
+        files
     }
 
     fn one_unit(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
@@ -617,9 +659,9 @@ fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependenc
 
 impl Ws {
     /// `base` and `lone` use `dep`, a path crate that is no member, and only `base` asks for its feature `more`. `third` uses
-    /// none of them.
+    /// none of them. What `affected` changes in its files fails the test.
     fn with_shared(name: &str) -> Self {
-        let ws = Self::new(name);
+        let ws = Self { untouched: true, ..Self::new(name) };
         ws.write(
             "Cargo.toml",
             "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"third\"]\nexclude = [\"vendor\"]\nresolver = \"3\"\n",
@@ -830,6 +872,18 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
 
+    // The lockfile is a link, and what it leads to changed.
+    ws.reset();
+    fs::create_dir(ws.dir.join("locks")).unwrap();
+    fs::rename(ws.dir.join("Cargo.lock"), ws.dir.join("locks/Cargo.lock")).unwrap();
+    std::os::unix::fs::symlink("locks/Cargo.lock", ws.dir.join("Cargo.lock")).unwrap();
+    ws.commit("a link");
+    cargo(&["update", "mid"]);
+    assert_eq!(ws.git(&["status", "--porcelain"]), " M locks/Cargo.lock\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone ("), "{err}");
+
     // With a lockfile that git doesn't have, the old features are those of the versions in it, and not of the newest.
     ws.reset();
     ws.write("base/Cargo.toml", &package("base", &on("dep", "\"more\"")));
@@ -954,13 +1008,9 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
     assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\n");
     ws.reset();
 
-    // The files of the checkout are as they were, those that a link in the copy led to as well.
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     fs::remove_file(ws.dir.join("app/README.md")).unwrap();
-    let before = ws.git(&["status", "--porcelain"]);
     assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\ntree\nclippy\ntree\ntest\n");
-    assert_eq!(ws.git(&["status", "--porcelain"]), before);
-    assert_eq!(fs::read_to_string(ws.dir.join("base/Cargo.toml")).unwrap(), uses("base", "dep", ""));
 
     // Where `A` and `a` are the same file, the copy has a link to the one when the other is put back.
     ws.reset();
@@ -968,7 +1018,6 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
     fs::remove_file(ws.dir.join("app/README.md")).unwrap();
     ws.write("app/Readme.md", "mine\n");
     ws.affected(&["main"]);
-    assert_eq!(fs::read_to_string(ws.dir.join("app/Readme.md")).unwrap(), "mine\n");
 
     // Cargo brings the old lockfile up to date, and that isn't the checkout's.
     ws.reset();
@@ -976,9 +1025,7 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
     ws.write("third/Cargo.toml", &uses("third", "extra", ""));
     ws.commit("out of date");
     ws.write("third/Cargo.toml", &third);
-    let before = ws.git(&["status", "--porcelain"]);
     assert!(run().contains("tree"));
-    assert_eq!(ws.git(&["status", "--porcelain"]), before);
 
     // Every member changed: nobody is left to find.
     for name in ["base", "app", "lone"] {
@@ -1053,7 +1100,7 @@ fn affected_downloads_what_the_change_replaced() {
         // As on a machine that never had the old one.
         fs::remove_dir_all(ws.root.join("cargo-home")).unwrap();
         let (code, err) = ws.affected_with(".", &["main"], &[("CARGO_NET_RETRY", "0")]);
-        assert!(err.contains("cargo downloads the packages it misses\n"), "{err}");
+        assert!(err.contains("offline, trying again with the network\n"), "{err}");
         (code, err)
     };
     let (code, err) = run();
@@ -1061,8 +1108,18 @@ fn affected_downloads_what_the_change_replaced() {
     // It has it now.
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(!err.contains("downloads"), "{err}");
+    assert!(!err.contains("trying again"), "{err}");
 
+    // The lockfile isn't in git, so the one there is lacks what the change dropped.
+    ws.git(&["rm", "--quiet", "--cached", "Cargo.lock"]);
+    ws.write(".gitignore", "Cargo.lock\n");
+    ws.commit("no lock file");
+    ws.write("base/Cargo.toml", &package("base", ""));
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+
+    ws.git(&["reset", "--quiet", "--hard", "HEAD~"]);
+    ws.write("base/Cargo.toml", &package("base", &on("new")));
     fs::rename(ws.root.join("old"), ws.root.join("away")).unwrap();
     let (code, err) = run();
     assert_eq!(code, Some(125), "{err}");
@@ -1102,12 +1159,9 @@ fn affected_reads_the_old_features_with_all_that_is_above_the_repository() {
     assert!(cargo.status().unwrap().success());
     ws.commit("a part");
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
-    let lock = || (fs::read(ws.root.join("Cargo.lock")).unwrap(), fs::metadata(ws.root.join("Cargo.lock")).unwrap().modified().unwrap());
-    let before = lock();
     let (code, err) = ws.affected_in("base", &["main"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("one-unit: features changed of dep, used by app, lone\n"), "{err}");
-    assert!(lock() == before, "the copy led to the lockfile itself");
 }
 
 #[test]
@@ -1183,21 +1237,98 @@ fn affected_keeps_the_features_for_build_scripts_apart() {
 }
 
 #[test]
+fn affected_never_writes_the_lockfile_that_the_workspace_had_before() {
+    let ws = Ws::with_shared("shared-root");
+    // This one doesn't know the variable that says where the lockfile is, as cargo before that setting.
+    let old = ws.root.join("old-cargo");
+    fs::write(&old, "#!/bin/sh\nunset CARGO_RESOLVER_LOCKFILE_PATH\nexec \"$REAL_CARGO\" \"$@\"\n").unwrap();
+    fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    // The old features can be read, unless it says why not.
+    let cant_tell = |why: Option<&str>| {
+        let env = [("CARGO", old.to_str().unwrap()), ("REAL_CARGO", &real)];
+        let (code, err) = ws.affected_with("third", &["main"], &env);
+        assert_eq!(code, Some(125), "{err}");
+        assert!(last(&err).contains("third/Cargo.toml changed and no step covers it"), "{err}");
+        assert!(last(&err).contains(why.unwrap_or_default()), "{err}");
+        assert_eq!(last(&err).contains("the features before the change can't be read"), why.is_some(), "{err}");
+    };
+    // Below, the lockfile isn't up to date at the merge base, and the change gives `third` a workspace of its own.
+    let own = package("third", "[workspace]\nmembers = [\"in\"]\n");
+    let in_ws = "[workspace]\nmembers = [\"third\", \"third/in\"]\n";
+    ws.write("third/in/Cargo.toml", &package("in", ""));
+    ws.write("third/in/src/lib.rs", "");
+
+    // It was a member of the workspace above it.
+    ws.write("Cargo.toml", in_ws);
+    ws.commit("above");
+    ws.write("third/Cargo.toml", &own);
+    cant_tell(None);
+
+    // That one is above the repository.
+    ws.reset();
+    fs::rename(ws.dir.join("Cargo.lock"), ws.root.join("Cargo.lock")).unwrap();
+    fs::remove_file(ws.dir.join("Cargo.toml")).unwrap();
+    fs::write(ws.root.join("Cargo.toml"), in_ws.replace("third", "ws/third")).unwrap();
+    ws.commit("above the repository");
+    ws.write("third/Cargo.toml", &own);
+    cant_tell(None);
+    fs::remove_file(ws.root.join("Cargo.toml")).unwrap();
+
+    // It named a directory that isn't above it.
+    ws.reset();
+    ws.write("beside/Cargo.toml", "[workspace]\nmembers = [\"../third\", \"../third/in\"]\n");
+    fs::rename(ws.root.join("Cargo.lock"), ws.dir.join("beside/Cargo.lock")).unwrap();
+    ws.write("third/Cargo.toml", &package("third", "").replace("edition", "workspace = \"../beside\"\nedition"));
+    ws.commit("beside");
+    ws.write("third/Cargo.toml", &own);
+    cant_tell(Some("the workspace had its root somewhere else"));
+}
+
+#[test]
+fn affected_never_writes_the_lockfile_that_the_configuration_names() {
+    let ws = Ws::with_shared("shared-config");
+    ws.write(".cargo/config.toml", "[resolver]\nlockfile-path = \"locks/Cargo.lock\"\n");
+    fs::create_dir(ws.dir.join("locks")).unwrap();
+    fs::copy(ws.dir.join("Cargo.lock"), ws.dir.join("locks/Cargo.lock")).unwrap();
+    ws.write("third/Cargo.toml", &uses("third", "extra", ""));
+    ws.commit("two lockfiles");
+    // With `extra` at the merge base, both are out of date there.
+    ws.write("third/Cargo.toml", &package("third", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    ws.reset();
+    fs::remove_file(ws.dir.join("Cargo.lock")).unwrap();
+    ws.affected(&["main"]);
+    ws.commit("only that one");
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("cargo keeps the lockfile somewhere else than "), "{err}");
+}
+
+#[test]
 fn affected_removes_the_copy_of_an_interrupted_run_and_no_other() {
     let ws = Ws::with_shared("shared-left");
     let temp = ws.root.join("temp");
-    let [left, going] = ["left", "going"].map(|name| temp.join(format!("one-unit-before-{name}")));
+    let [left, going, pipe] = ["left", "going", "pipe"].map(|name| temp.join(format!("one-unit-before-{name}")));
     for dir in [&left, &going] {
         fs::create_dir_all(dir.join("disk")).unwrap();
         fs::write(dir.join("lock"), "").unwrap();
         std::os::unix::fs::symlink(ws.dir.join("lone"), dir.join("disk/lone")).unwrap();
     }
+    // Opening this waits forever.
+    fs::create_dir(&pipe).unwrap();
+    assert!(Command::new("mkfifo").arg(pipe.join("lock")).status().unwrap().success());
     let lock = fs::File::open(going.join("lock")).unwrap();
     lock.lock().unwrap();
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     let (code, err) = ws.affected_with(".", &["main"], &[("TMPDIR", temp.to_str().unwrap())]);
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>(), [going]);
+    let mut kept: Vec<_> = fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).collect();
+    kept.sort();
+    assert_eq!(kept, [going, pipe]);
     assert!(ws.dir.join("lone/Cargo.toml").is_file());
 }
 

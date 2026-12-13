@@ -274,7 +274,10 @@ impl Before {
         for entry in fs::read_dir(&temp).into_iter().flatten().flatten() {
             // Nobody holds the lock of one that an interrupted run left.
             let ours = entry.file_name().to_string_lossy().starts_with("one-unit-before-");
-            if ours && File::open(entry.path().join("lock")).is_ok_and(|lock| lock.try_lock().is_ok()) {
+            let lock = entry.path().join("lock");
+            // Others can write here too, and opening a pipe waits for its other end.
+            let is_file = || fs::symlink_metadata(&lock).is_ok_and(|lock| lock.is_file());
+            if ours && is_file() && File::open(&lock).is_ok_and(|lock| lock.try_lock().is_ok()) {
                 drop(fs::remove_dir_all(entry.path()));
             }
         }
@@ -287,9 +290,8 @@ impl Before {
         fs::rename(&new, &dir)?;
         let before = Self { disk: dir.join("disk"), dir, _lock: lock };
 
-        // Never a link: cargo writes it when it is out of date.
-        let lock = root.join("Cargo.lock");
-        let put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([lock.as_path()]).collect();
+        let root_lock = root.join("Cargo.lock");
+        let put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([root_lock.as_path()]).collect();
         let parts: BTreeSet<&Path> = put_back.iter().flat_map(|p| p.ancestors().skip(1)).collect();
         let in_git = put_back.union(&parts).copied().filter(|p| p.starts_with(top)).collect();
         let old = objects(top, merge_base, in_git, &before.dir.join("names"))?;
@@ -297,7 +299,8 @@ impl Before {
         // Everything is made new, so nothing is written through a link to the checkout. One can be in the way where `A` and `a`
         // are the same file.
         // Cargo doesn't load a directory that `crates/*` matches and that has no manifest, so one that is new is left out.
-        for part in parts.iter().filter(|part| !part.starts_with(top) || was(part, "tree").is_some()) {
+        let made: Vec<&Path> = parts.iter().copied().filter(|part| !part.starts_with(top) || was(part, "tree").is_some()).collect();
+        for part in &made {
             fs::create_dir(before.at(part))?;
             // One that the change removed has no entries.
             for entry in fs::read_dir(part).into_iter().flatten() {
@@ -314,15 +317,27 @@ impl Before {
             // A directory lists each entry as `<mode> <name>\0<id>`, and this is the mode of a link.
             let entry = format!("120000 {}\0", path.file_name().unwrap_or_default().display());
             let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, entry.as_bytes()));
-            if is_link && **path != lock {
+            if is_link {
                 link(Path::new(str::from_utf8(content)?), &before.at(path))?;
             } else {
                 File::create_new(before.at(path))?.write_all(content)?;
             }
         }
-        if was(&lock, "blob").is_none() && lock.exists() {
+        if was(&root_lock, "blob").is_none() {
             // Git doesn't know the lockfile: what the manifests say is compared with the same versions then.
-            File::create_new(before.at(&lock))?.write_all(&fs::read(&lock)?)?;
+            // Cargo has just read or written it.
+            let text = fs::read(&root_lock).with_context(|| format!("cargo keeps the lockfile somewhere else than {}", root.display()))?;
+            File::create_new(before.at(&root_lock))?.write_all(&text)?;
+        }
+        // Cargo writes the lockfile when it is out of date, and the workspace can have had its root in any directory above. So
+        // none of them stays a link. Not in a directory that isn't made here: that can be the checkout's own.
+        for part in made {
+            let lock = before.at(part).join("Cargo.lock");
+            if fs::symlink_metadata(&lock).is_ok_and(|lock| lock.is_symlink()) {
+                let text = fs::read(&lock).with_context(|| format!("read {}", part.join("Cargo.lock").display()))?;
+                fs::remove_file(&lock)?;
+                File::create_new(&lock)?.write_all(&text)?;
+            }
         }
         Ok(before)
     }
@@ -396,24 +411,39 @@ impl Workspace {
     /// The features each package has when cargo builds these crates together, or the whole workspace. Not from `cargo
     /// metadata`: what it says includes features that only another platform's build has, or only a build script's.
     pub(crate) fn features(&self, crates: Option<&BTreeSet<Krate>>) -> anyhow::Result<Features> {
-        self.tree(&self.root, "", crates, "--offline")
+        self.tree(None, crates, Some("--offline"))
     }
 
     /// The features each package of the whole workspace had at the merge base.
     pub(crate) fn features_before(&self, top: &Path, merge_base: &str, changed: &[PathBuf]) -> anyhow::Result<Features> {
         let before = Before::new(top, merge_base, &self.root, changed)?;
-        let tree = |mode| self.tree(&before.at(&self.root), &before.disk.to_string_lossy(), None, mode);
-        tree("--offline").or_else(|_| {
+        let manifest = before.at(&self.root).join("Cargo.toml");
+        if !fs::read_to_string(&manifest).unwrap_or_default().lines().any(|line| line.starts_with("[workspace")) {
+            // Its `package.workspace` can lead to the checkout, where cargo would write the lockfile.
+            let args = ["locate-project", "--workspace", "--message-format", "plain", "--manifest-path"];
+            let out = cargo().args(args).arg(&manifest).stdin(Stdio::null()).output().context("start cargo")?;
+            let root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end());
+            let dir = root.parent().and_then(|dir| dir.canonicalize().ok());
+            anyhow::ensure!(dir.is_some_and(|dir| dir.starts_with(&before.dir)), "the workspace had its root somewhere else");
+        }
+        self.tree(Some(&before), None, Some("--offline")).or_else(|_| {
             // The change replaced a version that this machine never had, as it does after a bump on a clean one.
-            say("can't read the features before the change offline, so cargo downloads the packages it misses");
-            tree("--locked")
+            say("can't read the features before the change offline, trying again with the network");
+            self.tree(Some(&before), None, None)
         })
     }
 
     /// Runs where we were started, for the toolchain and the configuration of the checkout.
-    fn tree(&self, root: &Path, prefix: &str, crates: Option<&BTreeSet<Krate>>, mode: &str) -> anyhow::Result<Features> {
+    fn tree(&self, before: Option<&Before>, crates: Option<&BTreeSet<Krate>>, offline: Option<&str>) -> anyhow::Result<Features> {
+        let root = before.map_or_else(|| self.root.clone(), |before| before.at(&self.root));
+        let prefix = &before.map_or_default(|before| before.disk.to_string_lossy());
         let mut tree = cargo();
-        tree.args(["tree", mode, "--color", "never", "--charset", "utf8", "--format", deps::TREE, "--target", &self.host]);
+        if before.is_some() {
+            // The configuration can name a lockfile of the checkout, and this goes before it.
+            tree.env("CARGO_RESOLVER_LOCKFILE_PATH", root.join("Cargo.lock"));
+        }
+        tree.arg("tree").args(offline);
+        tree.args(["--color", "never", "--charset", "utf8", "--format", deps::TREE, "--target", &self.host]);
         tree.arg("--manifest-path").arg(root.join("Cargo.toml")).args(self.all_features.then_some("--all-features"));
         match crates {
             Some(crates) => tree.args(crates.iter().flat_map(|k| ["-p", &k.id])),
@@ -422,7 +452,7 @@ impl Workspace {
         let out = tree.stdin(Stdio::null()).output().context("start cargo")?;
         if !out.status.success() {
             // In one line, without what came before the error, the advice after it and the directory of the copy.
-            let said = String::from_utf8_lossy(&out.stderr).replace(prefix, "");
+            let said = String::from_utf8_lossy(&out.stderr).replace(&**prefix, "");
             let error = said.lines().map(str::trim).skip_while(|l| !l.starts_with("error")).take_while(|l| !l.starts_with("note:"));
             anyhow::bail!("{}", error.filter(|l| !l.is_empty() && *l != "Caused by:").collect::<Vec<_>>().join(": "));
         }
