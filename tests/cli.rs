@@ -595,7 +595,8 @@ fn affected_cant_tell_with_a_list_that_is_wrong() {
     }
     ws.reset();
     ws.write("Cargo.toml", &root.replace(&root[root.find("[workspace.metadata").unwrap()..], "[workspace.metadata]\none-unit = []\n"));
-    let (_, err) = ws.affected_in("rust", &["main"]);
+    let (code, err) = ws.affected_in("rust", &["main"]);
+    assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("`one-unit` in rust/Cargo.toml isn't a table"), "{err}");
 
     // In a crate that the change doesn't touch, and whose file it removes: the list would be wrong for every change after it.

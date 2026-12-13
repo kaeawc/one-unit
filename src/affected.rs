@@ -151,7 +151,8 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
         let own = owner(nodes, path);
         // In a crate that cargo didn't load. The tests of another may use it, as a fixture, but no step compiles it.
         let around = own.and_then(|o| nodes[o].dir.as_deref()).unwrap_or(root);
-        let inner = manifests.iter().any(|m| path.starts_with(m) && !around.starts_with(m));
+        // With no owner, a package above the workspace root is as unloaded as one below it.
+        let inner = manifests.iter().any(|m| path.starts_with(m) && if own.is_some() { !around.starts_with(m) } else { m != root });
         if let Some(o) = own {
             hit.push(o);
             if !ignored && inner {
@@ -608,6 +609,23 @@ mod tests {
         // A list that is new with this change runs its crate and excuses nothing.
         let p = plan_reading(&nodes, &["data/x"], &[(0, "data")], true);
         assert_eq!((names(&p).0, files(&p.outside)), (vec!["a"], vec!["data/x"]));
+    }
+
+    #[test]
+    fn a_read_does_not_cover_a_package_above_the_workspace() {
+        // The workspace is `/r/rust`; `/r` is a package that cargo didn't load.
+        let nodes = graph(&[("a", Some("a"), true, &[])]);
+        let nodes: Vec<Node> = nodes.into_iter().map(|n| Node { dir: Some("/r/rust/a".into()), ..n }).collect();
+        let run = |file: &str, read: &str, manifests: &[&str]| {
+            let reads = vec![Read { path: read.into(), by: 0, edited: false }];
+            let manifests: Vec<PathBuf> = manifests.iter().map(PathBuf::from).collect();
+            plan(Path::new("/r/rust"), &nodes, &[file.into()], &Narrowed::default(), &manifests, &Lists { reads, ..Lists::default() })
+        };
+        let p = run("/r/src/lib.rs", "/r/src", &["/r", "/r/rust"]);
+        assert_eq!((p.outside.len(), p.unchecked().len()), (1, 1), "nothing compiles it, so the answer can't be 0");
+        // Plain directory with no `Cargo.toml` above it short of the root: the reading crate owns the file.
+        let p = run("/r/data/x.json", "/r/data", &["/r/rust"]);
+        assert_eq!((p.changed.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), p.unchecked().len()), (vec!["a"], 0));
     }
 
     /// What `cargo tree` says: each package with its features.
