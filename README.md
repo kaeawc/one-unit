@@ -51,8 +51,9 @@ one-unit: passed: affected origin/main: clippy and test core; clippy app (0.80 s
 The change is every file that differs between the merge base of the base and `HEAD`, and the working tree:
 staged, unstaged and untracked (not ignored) files, and a rename counts as both paths. Each file belongs to
 the package whose directory is the deepest one containing it; a path git reports as a whole directory (a
-submodule, an embedded repository) touches every package below it. Then, stopping at the first step that
-fails:
+submodule, an embedded repository) touches every package below it. A change to `Cargo.lock` or to the root
+manifest's `[workspace.dependencies]` also changes the members that use what is different in it (see below), so
+their tests run too. Then, stopping at the first step that fails:
 
 1. `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
 2. `cargo test --no-fail-fast -p <changed>...`
@@ -72,10 +73,19 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
   `--ignore` applies, for when the member's tests cover it.
 - a workspace-wide file, when some member was not among the changed crates. These are the root `Cargo.toml` and
-  `Cargo.lock`, and `rust-toolchain`, `rust-toolchain.toml`, `clippy.toml`, `.clippy.toml` and anything under
-  `.cargo/` anywhere in the repository: they can break any crate, and checking them all would make the work grow
-  with the repository. One inside exactly one member's directory (no other crate at or below it) is that
-  member's own. In a repository of one crate there is no other member, so it passes.
+  `Cargo.lock` when they can't be narrowed (see below), and `rust-toolchain`, `rust-toolchain.toml`, `clippy.toml`,
+  `.clippy.toml` and anything under `.cargo/` anywhere in the repository: they can break any crate, and checking
+  them all would make the work grow with the repository. One inside exactly one member's directory (no other crate
+  at or below it) is that member's own. In a repository of one crate there is no other member, so it passes.
+
+The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and narrowed to the crates they reach:
+
+- **`Cargo.lock`:** the packages that are new or different in it, and every member that uses one, directly or
+  through others. It can't be narrowed when one of them isn't in the graph (for another platform, or behind a
+  feature that is off), or when anything but its packages is different.
+- **Root `Cargo.toml`:** the entries of `[workspace.dependencies]` that differ, every member that lists one, and
+  every member that uses a package of its name through others. It can't be narrowed when another section is
+  different too; comments don't count.
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
@@ -108,7 +118,8 @@ git bisect run one-unit test rb::e2e serves_http
 - It runs cargo, so it is as fast as cargo's build cache lets it be.
 - Only tests using Rust's standard harness.
 - `affected` uses default features and this platform, and takes no cargo arguments: a feature one crate has and
-  a dependent lacks would read as a failure. It needs `git` on `PATH`.
+  a dependent lacks would read as a failure. A crate that uses a changed crate or package only for another
+  platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
 - `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
   sees, under `#[cfg(not(clippy))]`, isn't checked.
 - Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.

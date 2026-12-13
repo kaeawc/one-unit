@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::deps::Locked;
+
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Krate {
@@ -13,11 +15,16 @@ pub(crate) struct Krate {
 /// A package in cargo's resolved graph.
 pub(crate) struct Node {
     pub(crate) krate: Krate,
+    pub(crate) version: String,
+    /// The registry or repository it comes from. A package by path has none.
+    pub(crate) source: Option<String>,
     /// Where its files are. Only packages by path have one: members, and path crates outside the workspace.
     pub(crate) dir: Option<PathBuf>,
     pub(crate) member: bool,
     /// What it uses.
     pub(crate) deps: Vec<Dep>,
+    /// Every dependency in its manifest, used here or not: the key, and the package's name. Only for packages by path.
+    pub(crate) lists: Vec<(String, String)>,
 }
 
 pub(crate) struct Dep {
@@ -27,10 +34,45 @@ pub(crate) struct Dep {
     pub(crate) dev: bool,
 }
 
+/// What changes to `Cargo.lock` and the root `Cargo.toml` come down to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Narrowed {
+    /// Those of the two whose whole effect is in `seeds`.
+    pub(crate) files: Vec<PathBuf>,
+    /// Nodes that are different although no file of ours in them changed. By index.
+    pub(crate) seeds: BTreeSet<usize>,
+}
+
+impl Narrowed {
+    /// `Cargo.lock` at `path` differs by these packages, or by something that can't be told.
+    pub(crate) fn lock(&mut self, nodes: &[Node], path: PathBuf, packages: Option<&[Locked]>) {
+        let Some(packages) = packages else { return };
+        let same = |n: &Node, p: &Locked| n.krate.name == p.name && n.version == p.version && n.source == p.source;
+        let found: Vec<_> = packages.iter().filter_map(|p| nodes.iter().position(|n| same(n, p))).collect();
+        // One that isn't in the graph is for another platform or a feature that is off: nothing here checks it.
+        if found.len() == packages.len() {
+            self.files.push(path);
+        }
+        self.seeds.extend(found);
+    }
+
+    /// The root `Cargo.toml` at `path` differs by these workspace dependencies, or by something that can't be told.
+    pub(crate) fn manifest(&mut self, nodes: &[Node], path: PathBuf, keys: Option<&BTreeSet<String>>) {
+        let Some(keys) = keys else { return };
+        self.files.push(path);
+        for (i, node) in nodes.iter().enumerate() {
+            for (_, name) in node.lists.iter().filter(|(key, _)| keys.contains(key)) {
+                self.seeds.insert(i);
+                self.seeds.extend((0..nodes.len()).filter(|&used| nodes[used].krate.name == *name));
+            }
+        }
+    }
+}
+
 /// What a change touches. Each list is sorted and has no duplicates.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// Members with a changed file.
+    /// Members with a changed file, or that use a package a narrowed file changed: nothing else tests it.
     pub(crate) changed: Vec<Krate>,
     /// Members that use a changed package, and are not changed themselves.
     pub(crate) dependents: Vec<Krate>,
@@ -63,14 +105,21 @@ const CONFIG: [&str; 4] = ["rust-toolchain", "rust-toolchain.toml", "clippy.toml
 /// `root`, and every path in `changed` and `ignore`, is absolute and canonical on its directories.
 /// A path that is a directory (a submodule, an embedded repository) touches every package below it.
 /// `manifests` are the directories above a changed path that hold a `Cargo.toml`.
-pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], manifests: &[PathBuf], ignore: &[PathBuf]) -> Plan {
+pub(crate) fn plan(
+    root: &Path,
+    nodes: &[Node],
+    changed: &[PathBuf],
+    narrowed: &Narrowed,
+    manifests: &[PathBuf],
+    ignore: &[PathBuf],
+) -> Plan {
     let mut touched = BTreeSet::new();
     let (mut wide, mut path_crates, mut outside) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut unloaded = BTreeSet::new();
     for path in changed {
         // A root package owns these too: in a repository of one crate, that is every crate.
         let is_wide = config_dir(root, path).is_some_and(|dir| !in_one_member(nodes, &dir));
-        if is_wide {
+        if is_wide && !narrowed.files.contains(path) {
             wide.insert(path.clone());
         }
         let mut hit: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].dir.as_ref().is_some_and(|d| d.starts_with(path))).collect();
@@ -94,24 +143,29 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], manifests: 
         }
     }
 
-    // Users of a changed package, and of those. A dev edge adds the user but is not followed.
     let mut users = vec![Vec::new(); nodes.len()];
     for (user, node) in nodes.iter().enumerate() {
         for dep in &node.deps {
             users[dep.to].push((user, dep.dev));
         }
     }
-    let mut expanded = touched.clone();
-    let mut queue: Vec<usize> = touched.iter().copied().collect();
-    let mut dependents = BTreeSet::new();
-    while let Some(used) = queue.pop() {
-        for &(user, dev) in users[used].iter().filter(|(user, _)| !touched.contains(user)) {
-            dependents.insert(user);
-            if !dev && expanded.insert(user) {
-                queue.push(user);
+    // Users of these packages, and of those. A dev edge adds the user but is not followed.
+    let users_of = |used: &BTreeSet<usize>| {
+        let mut expanded = used.clone();
+        let mut queue: Vec<usize> = used.iter().copied().collect();
+        let mut found = BTreeSet::new();
+        while let Some(used) = queue.pop() {
+            for &(user, dev) in &users[used] {
+                found.insert(user);
+                if !dev && expanded.insert(user) {
+                    queue.push(user);
+                }
             }
         }
-    }
+        found
+    };
+    touched.extend((&narrowed.seeds | &users_of(&narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
+    let dependents = &users_of(&touched) - &touched;
 
     let members = |set: BTreeSet<usize>| -> Vec<Krate> {
         set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect::<BTreeSet<_>>().into_iter().collect()
@@ -167,9 +221,12 @@ mod tests {
             .iter()
             .map(|&(name, dir, member, deps)| Node {
                 krate: Krate { name: name.into(), id: format!("{name}@0") },
+                version: "0.0.0".into(),
+                source: dir.is_none().then(|| "registry".into()),
                 dir: dir.map(|d| Path::new("/w").join(d)),
                 member,
                 deps: deps.iter().map(|&(used, dev)| Dep { to: index(used), dev }).collect(),
+                lists: deps.iter().map(|&(used, _)| (format!("{used}-key"), used.into())).collect(),
             })
             .collect()
     }
@@ -189,7 +246,17 @@ mod tests {
         // Every package by path has a manifest, and so does `fuzz`, which is no node.
         let mut manifests: Vec<PathBuf> = nodes.iter().filter_map(|n| n.dir.clone()).collect();
         manifests.push(Path::new("/w/fuzz").into());
-        plan(Path::new("/w"), nodes, &all(files), &manifests, &all(ignore))
+        plan(Path::new("/w"), nodes, &all(files), &Narrowed::default(), &manifests, &all(ignore))
+    }
+
+    /// The plan when `Cargo.lock` is the only changed file and differs by these packages.
+    fn plan_of_lock(nodes: &[Node], packages: &[(&str, &str)]) -> Plan {
+        let source = |name: &str| nodes.iter().find(|n| n.krate.name == name).and_then(|n| n.source.clone());
+        let locked = |&(name, version): &(&str, &str)| Locked { name: name.into(), version: version.into(), source: source(name) };
+        let path = PathBuf::from("/w/Cargo.lock");
+        let mut narrowed = Narrowed::default();
+        narrowed.lock(nodes, path.clone(), Some(&packages.iter().map(locked).collect::<Vec<_>>()));
+        plan(Path::new("/w"), nodes, &[path], &narrowed, &[], &[])
     }
 
     fn names(plan: &Plan) -> (Vec<&str>, Vec<&str>) {
@@ -350,6 +417,65 @@ mod tests {
         // A member that wasn't changed is.
         assert_eq!(plan_of(&nodes, &["Cargo.lock"]).unchecked(), [Path::new("/w/Cargo.lock")]);
         assert_eq!(plan_of(&nodes, &["Cargo.lock", "a/x"]).unchecked().len(), 0);
+        // Narrowed, it is still the root package's file.
+        let nodes = graph(&[("root", Some(""), true, &[]), ("a", Some("a"), true, &[]), ("b", Some("b"), true, &[])]);
+        let p = plan_of_lock(&nodes, &[("a", "0.0.0")]);
+        assert_eq!((names(&p).0, p.unchecked().len()), (vec!["a", "root"], 0));
+    }
+
+    #[test]
+    fn whoever_reaches_a_package_the_lockfile_changed_is_changed() {
+        let nodes = graph(&[
+            ("deep", None, false, &[]),
+            ("registry", None, false, &[("deep", false)]),
+            ("mid", Some("vendor/mid"), false, &[("registry", false)]),
+            ("a", Some("a"), true, &[("mid", false)]),
+            ("uses-a", Some("uses-a"), true, &[("a", false)]),
+            ("tests-a", Some("tests-a"), true, &[("a", true)]),
+            ("uses-tests-a", Some("uses-tests-a"), true, &[("tests-a", false)]),
+            ("uses-that", Some("uses-that"), true, &[("uses-tests-a", false)]),
+            ("lone", Some("lone"), true, &[]),
+        ]);
+        let p = plan_of_lock(&nodes, &[("deep", "0.0.0")]);
+        // The dev edge is reached and not passed; its crate is then one that changed, with dependents.
+        assert_eq!(names(&p), (vec!["a", "tests-a", "uses-a"], vec!["uses-tests-a", "uses-that"]));
+        assert_eq!(p.unchecked().len(), 0, "no file of `mid` changed");
+
+        let p = plan_of_lock(&nodes, &[("lone", "0.0.0")]);
+        assert_eq!(names(&p), (vec!["lone"], vec![]));
+
+        // Another version isn't in the graph: what is there is still checked.
+        let p = plan_of_lock(&nodes, &[("lone", "0.0.0"), ("deep", "0.0.1")]);
+        assert_eq!(names(&p).0, ["lone"]);
+        assert_eq!(p.unchecked(), [Path::new("/w/Cargo.lock")]);
+        let mut narrowed = Narrowed::default();
+        narrowed.lock(&nodes, "/w/Cargo.lock".into(), None);
+        narrowed.manifest(&nodes, "/w/Cargo.toml".into(), None);
+        assert_eq!(narrowed, Narrowed::default());
+    }
+
+    #[test]
+    fn a_workspace_dependency_seeds_who_lists_it_and_every_package_of_its_name() {
+        let mut nodes = graph(&[
+            ("dep", None, false, &[]),
+            ("registry", None, false, &[("dep", false)]),
+            ("lists", Some("lists"), true, &[("dep", true)]),
+            ("through", Some("through"), true, &[("registry", false)]),
+            ("off", Some("off"), true, &[]),
+            ("lone", Some("lone"), true, &[]),
+        ]);
+        // Optional, or for another platform: not in the graph.
+        nodes[4].lists.push(("dep-key".into(), "dep".into()));
+        let seeds = |key: &str| {
+            let mut narrowed = Narrowed::default();
+            narrowed.manifest(&nodes, "/w/Cargo.toml".into(), Some(&BTreeSet::from([key.to_owned()])));
+            narrowed
+        };
+        let p = plan(Path::new("/w"), &nodes, &["/w/Cargo.toml".into()], &seeds("dep-key"), &[], &[]);
+        assert_eq!(names(&p), (vec!["lists", "off", "through"], vec![]));
+        assert_eq!(p.unchecked().len(), 0);
+        // By its key, not its name.
+        assert_eq!(seeds("dep").seeds.len(), 0);
     }
 
     #[test]
