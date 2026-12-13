@@ -920,7 +920,7 @@ fn range_names_the_first_commit_that_fails() {
     assert_eq!(walked(&err), [("one", pass), ("two", pass), ("three", "FAILED")], "{err}");
     let (bad, good) = (ws.short("broken~1"), ws.short("broken~2"));
     assert!(last(&err).starts_with(&format!("one-unit: FAILED: base works: first at {bad}, passed at {good} (")), "{err}");
-    assert_eq!(err.matches("Compiling base").count(), 1, "only the output of the commit that fails: {err}");
+    assert_eq!(err.matches("Compiling").count(), 1, "only the output of the commit that fails: {err}");
 
     // Up to HEAD, which is past a commit that doesn't build.
     ws.branch("gap", &[("one", WORKS), ("two", UNBUILT), ("three", BREAKS)]);
