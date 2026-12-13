@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -260,59 +260,75 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
 /// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched
 /// is put back, and all else is a link to the checkout. So making it takes as long as the change is big.
 struct Before {
-    /// Stands for `/`: a crate by path outside the repository has to be where the manifests say.
     dir: PathBuf,
+    /// In `dir`, and stands for `/`: what the manifests name outside the repository has to be where they say.
+    disk: PathBuf,
+    /// Held as long as this is used.
+    _lock: File,
 }
 
 impl Before {
-    /// `outside` are the path crates that aren't below `top`.
-    fn new(top: &Path, merge_base: &str, root: &Path, changed: &[PathBuf], outside: &BTreeSet<&Path>) -> anyhow::Result<Self> {
+    fn new(top: &Path, merge_base: &str, root: &Path, changed: &[PathBuf]) -> anyhow::Result<Self> {
         #[expect(clippy::disallowed_methods, reason = "below the repository, cargo would take it for a part of it")]
         let temp = std::env::temp_dir().canonicalize().context("no temporary directory")?;
-        let dir = temp.join(format!("one-unit-before-{:016x}", RandomState::new().build_hasher().finish()));
-        fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-        let before = Self { dir };
+        for entry in fs::read_dir(&temp).into_iter().flatten().flatten() {
+            // Nobody holds the lock of one that an interrupted run left.
+            let ours = entry.file_name().to_string_lossy().starts_with("one-unit-before-");
+            if ours && File::open(entry.path().join("lock")).is_ok_and(|lock| lock.try_lock().is_ok()) {
+                drop(fs::remove_dir_all(entry.path()));
+            }
+        }
+        let id = format!("{:016x}", RandomState::new().build_hasher().finish());
+        let [new, dir] = ["new", "before"].map(|kind| temp.join(format!("one-unit-{kind}-{id}")));
+        fs::create_dir(&new).with_context(|| format!("create {}", new.display()))?;
+        let lock = File::create(new.join("lock"))?;
+        lock.lock()?;
+        // Only now another run can take it for one that was left.
+        fs::rename(&new, &dir)?;
+        let before = Self { disk: dir.join("disk"), dir, _lock: lock };
 
         // Never a link: cargo writes it when it is out of date.
         let lock = root.join("Cargo.lock");
         let put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([lock.as_path()]).collect();
-        let parts: BTreeSet<&Path> = put_back.iter().flat_map(|p| p.ancestors().skip(1).take_while(|a| a.starts_with(top))).collect();
-        let old = objects(top, merge_base, &put_back | &parts, &before.dir.join("names"))?;
-        let was = |path: &Path, kind: &str| old.get(path).filter(|(is, _)| is == kind);
+        let parts: BTreeSet<&Path> = put_back.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+        let in_git = put_back.union(&parts).copied().filter(|p| p.starts_with(top)).collect();
+        let old = objects(top, merge_base, in_git, &before.dir.join("names"))?;
+        let was = |path: &Path, kind: &str| old.get(path).filter(|(is, _)| is == kind).map(|(_, content)| content);
+        // Everything is made new, so nothing is written through a link to the checkout. One can be in the way where `A` and `a`
+        // are the same file.
         // Cargo doesn't load a directory that `crates/*` matches and that has no manifest, so one that is new is left out.
-        for part in parts.iter().filter(|part| was(part, "tree").is_some()) {
-            fs::create_dir_all(before.at(part))?;
+        for part in parts.iter().filter(|part| !part.starts_with(top) || was(part, "tree").is_some()) {
+            fs::create_dir(before.at(part))?;
             // One that the change removed has no entries.
             for entry in fs::read_dir(part).into_iter().flatten() {
-                let path = entry?.path();
+                let entry = entry?;
+                let path = entry.path();
                 // Git names a repository in this one, and not the files in it.
-                if !parts.contains(&*path) && (path.is_dir() || !put_back.contains(&*path)) {
+                if !parts.contains(&*path) && (entry.file_type()?.is_dir() || !put_back.contains(&*path)) {
                     link(&path, &before.at(&path))?;
                 }
             }
         }
-        for path in outside {
-            let at = before.at(path);
-            // It can be in one that is there already.
-            if at.symlink_metadata().is_err() {
-                fs::create_dir_all(at.parent().context("a crate at the top of the disk")?)?;
-                link(path, &at)?;
-            }
-        }
         for path in &put_back {
-            if let Some((_, text)) = was(path, "blob") {
-                fs::write(before.at(path), text)?;
+            let Some(content) = was(path, "blob") else { continue };
+            // A directory lists each entry as `<mode> <name>\0<id>`, and this is the mode of a link.
+            let entry = format!("120000 {}\0", path.file_name().unwrap_or_default().display());
+            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, entry.as_bytes()));
+            if is_link && **path != lock {
+                link(Path::new(str::from_utf8(content)?), &before.at(path))?;
+            } else {
+                File::create_new(before.at(path))?.write_all(content)?;
             }
         }
         if was(&lock, "blob").is_none() && lock.exists() {
             // Git doesn't know the lockfile: what the manifests say is compared with the same versions then.
-            fs::copy(&lock, before.at(&lock))?;
+            File::create_new(before.at(&lock))?.write_all(&fs::read(&lock)?)?;
         }
         Ok(before)
     }
 
     fn at(&self, path: &Path) -> PathBuf {
-        self.dir.join(path.strip_prefix("/").unwrap_or(path))
+        self.disk.join(path.strip_prefix("/").unwrap_or(path))
     }
 }
 
@@ -323,6 +339,10 @@ impl Drop for Before {
             say(&format!("{e:#}"));
         }
     }
+}
+
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
 }
 
 #[cfg(unix)]
@@ -375,22 +395,25 @@ pub(crate) struct Workspace {
 impl Workspace {
     /// The features each package has when cargo builds these crates together, or the whole workspace. Not from `cargo
     /// metadata`: what it says includes features that only another platform's build has, or only a build script's.
-    pub(crate) fn features(&self, crates: Option<&[Krate]>) -> anyhow::Result<Features> {
-        self.tree(&self.root, "", crates)
+    pub(crate) fn features(&self, crates: Option<&BTreeSet<Krate>>) -> anyhow::Result<Features> {
+        self.tree(&self.root, "", crates, "--offline")
     }
 
-    /// The features each package of the whole workspace had at the merge base. Downloads nothing.
+    /// The features each package of the whole workspace had at the merge base.
     pub(crate) fn features_before(&self, top: &Path, merge_base: &str, changed: &[PathBuf]) -> anyhow::Result<Features> {
-        let dirs = self.nodes.iter().filter_map(|n| n.dir.as_deref());
-        let outside = dirs.filter(|dir| !dir.starts_with(top) && !top.starts_with(dir)).collect();
-        let before = Before::new(top, merge_base, &self.root, changed, &outside)?;
-        self.tree(&before.at(&self.root), &before.dir.to_string_lossy(), None)
+        let before = Before::new(top, merge_base, &self.root, changed)?;
+        let tree = |mode| self.tree(&before.at(&self.root), &before.disk.to_string_lossy(), None, mode);
+        tree("--offline").or_else(|_| {
+            // The change replaced a version that this machine never had, as it does after a bump on a clean one.
+            say("can't read the features before the change offline, so cargo downloads the packages it misses");
+            tree("--locked")
+        })
     }
 
     /// Runs where we were started, for the toolchain and the configuration of the checkout.
-    fn tree(&self, root: &Path, prefix: &str, crates: Option<&[Krate]>) -> anyhow::Result<Features> {
+    fn tree(&self, root: &Path, prefix: &str, crates: Option<&BTreeSet<Krate>>, mode: &str) -> anyhow::Result<Features> {
         let mut tree = cargo();
-        tree.args(["tree", "--offline", "--color", "never", "--prefix", "none", "--format", deps::TREE, "--target", &self.host]);
+        tree.args(["tree", mode, "--color", "never", "--charset", "utf8", "--format", deps::TREE, "--target", &self.host]);
         tree.arg("--manifest-path").arg(root.join("Cargo.toml")).args(self.all_features.then_some("--all-features"));
         match crates {
             Some(crates) => tree.args(crates.iter().flat_map(|k| ["-p", &k.id])),

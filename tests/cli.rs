@@ -659,7 +659,7 @@ fn uses(name: &str, dep: &str, features: &str) -> String {
 }
 
 #[test]
-fn affected_checks_who_shares_a_dependency_that_loses_or_gains_a_feature() {
+fn affected_checks_who_shares_a_dependency_that_loses_a_feature() {
     let ws = Ws::with_shared("shared");
     // `lone` is what the change doesn't touch, and it uses what only `base` asks for.
     ws.write("lone/src/lib.rs", "pub fn run() {\n    dep::more()\n}\n");
@@ -671,7 +671,7 @@ fn affected_checks_who_shares_a_dependency_that_loses_or_gains_a_feature() {
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("one-unit: features changed of dep, used by app, lone\n"), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
 
     // A build script that still asks for it doesn't give it to `lone`, and neither does another platform's crate.
     ws.reset();
@@ -693,20 +693,35 @@ fn affected_checks_who_shares_a_dependency_that_loses_or_gains_a_feature() {
     fs::remove_dir_all(ws.dir.join("base")).unwrap();
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, lone"), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone, third ("), "{err}");
+}
 
+#[test]
+fn affected_checks_who_shares_a_dependency_that_gains_a_feature() {
     // One more feature changes what `lone` does, and only its tests show it.
     let ws = Ws::with_shared("shared-gain");
     ws.write("base/Cargo.toml", &uses("base", "dep", "\"more\", \"loud\""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test app, base, lone ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test app, lone ("), "{err}");
+    // Alone `lone` would pass: nothing it uses asks for the feature.
+    ws.write("app/Cargo.toml", &package("app", ""));
+    ws.write("app/src/lib.rs", "");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test base, lone ("), "{err}");
+    ws.reset();
 
     // Nothing in `lone` goes by this one.
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test app, base, lone ("), "{err}");
+    assert!(
+        last(&err).starts_with(
+            "one-unit: passed: affected main: clippy and test base; clippy app; for changed features clippy and test app, lone ("
+        ),
+        "{err}"
+    );
 
     // A manifest that changes no feature adds no crate. Nor does a feature that another crate still asks for.
     ws.write("base/Cargo.toml", &format!("{}\n[package.metadata.x]\ny = 1\n", uses("base", "dep", "\"more\"")));
@@ -737,7 +752,7 @@ fn affected_follows_a_feature_of_a_member_and_one_through_the_root_manifest() {
     ws.write("app/Cargo.toml", &package("app", "[dependencies]\nbase = { path = \"../base\" }\n"));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone"), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, lone ("), "{err}");
 
     // The workspace's entry is for `extra`, and that is what turns the feature of `dep` on.
     let ws = Ws::with_shared("shared-entry");
@@ -757,7 +772,30 @@ fn affected_follows_a_feature_of_a_member_and_one_through_the_root_manifest() {
     ws.write("Cargo.toml", &root(""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let mut git = Command::new("git");
+    git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).current_dir(dir);
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        git.env_remove(var);
+    }
+    assert!(git.status().unwrap().success(), "git {args:?}");
+}
+
+/// A git repository for a crate, to which `publish` adds versions.
+fn repository(dir: &Path, lib: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    git_in(dir, &["init", "--quiet", "--initial-branch=main"]);
+}
+
+fn publish(dir: &Path, manifest: &str) {
+    fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    git_in(dir, &["add", "--all"]);
+    git_in(dir, &["commit", "--quiet", "--message", "version"]);
 }
 
 #[test]
@@ -765,24 +803,8 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     let ws = Ws::with_shared("shared-lock");
     // Two repositories, as only a package that isn't by path has versions of its own: `mid` asks for a feature of `dep`.
     let (dep, mid) = (ws.root.join("dep"), ws.root.join("mid"));
-    let git = |dir: &Path, args: &[&str]| {
-        let mut git = Command::new("git");
-        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).current_dir(dir);
-        git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
-        for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-            git.env_remove(var);
-        }
-        assert!(git.status().unwrap().success(), "git {args:?}");
-    };
-    let publish = |dir: &Path, manifest: &str| {
-        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
-        git(dir, &["add", "--all"]);
-        git(dir, &["commit", "--quiet", "--message", "version"]);
-    };
     for (dir, lib) in [(&dep, "#[cfg(feature = \"more\")]\npub fn more() {}\n"), (&mid, "")] {
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/lib.rs"), lib).unwrap();
-        git(dir, &["init", "--quiet", "--initial-branch=main"]);
+        repository(dir, lib);
     }
     let on = |name: &str, features: &str| {
         format!("[dependencies]\n{name} = {{ git = \"file://{}/{name}\", features = [{features}] }}\n", ws.root.display())
@@ -806,7 +828,7 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     assert_eq!(ws.git(&["status", "--porcelain"]), " M Cargo.lock\n");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
 
     // With a lockfile that git doesn't have, the old features are those of the versions in it, and not of the newest.
     ws.reset();
@@ -822,7 +844,7 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     ws.write("base/Cargo.toml", &package("base", &on("dep", "")));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
 }
 
 #[test]
@@ -840,13 +862,13 @@ fn affected_does_not_blame_the_change_for_a_feature_that_another_crate_gives() {
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(err.contains("one-unit: clippy again with third, for the features of the whole workspace\n"), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test app, base, lone; built with third ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; for changed features clippy and test app, lone (built with third) ("), "{err}");
 
     // With `third` there it still fails, in the tests and then in clippy.
     ws.write("base/Cargo.toml", &uses("base", "dep", "\"loud\""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test app, base, lone, third ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test app, lone, third ("), "{err}");
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     ws.write("lone/src/lib.rs", "pub fn run() {\n    extra::more();\n    dep::more()\n}\n");
     ws.commit("and what `base` gives");
@@ -855,7 +877,7 @@ fn affected_does_not_blame_the_change_for_a_feature_that_another_crate_gives() {
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone, third ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone, third ("), "{err}");
 }
 
 #[test]
@@ -901,7 +923,7 @@ fn affected_cant_tell_when_the_features_before_the_change_cant_be_read() {
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     let (code, err) = ws.affected(&["HEAD"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).contains("clippy and test app, base, lone ("), "{err}");
+    assert!(last(&err).contains("for changed features clippy and test app, lone ("), "{err}");
 }
 
 #[test]
@@ -927,14 +949,26 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
     };
     ws.write("third/src/lib.rs", "// x\n");
     assert_eq!(run(), "metadata\nclippy\ntest\n");
+    // With a manifest that changes no feature there is nobody to check after that.
+    ws.write("third/Cargo.toml", &package("third", "[package.metadata.x]\ny = 1\n"));
+    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\n");
+    ws.reset();
 
     // The files of the checkout are as they were, those that a link in the copy led to as well.
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     fs::remove_file(ws.dir.join("app/README.md")).unwrap();
     let before = ws.git(&["status", "--porcelain"]);
-    assert_eq!(run(), "metadata\ntree\ntree\nclippy\ntest\n");
+    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\ntree\nclippy\ntree\ntest\n");
     assert_eq!(ws.git(&["status", "--porcelain"]), before);
     assert_eq!(fs::read_to_string(ws.dir.join("base/Cargo.toml")).unwrap(), uses("base", "dep", ""));
+
+    // Where `A` and `a` are the same file, the copy has a link to the one when the other is put back.
+    ws.reset();
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    fs::remove_file(ws.dir.join("app/README.md")).unwrap();
+    ws.write("app/Readme.md", "mine\n");
+    ws.affected(&["main"]);
+    assert_eq!(fs::read_to_string(ws.dir.join("app/Readme.md")).unwrap(), "mine\n");
 
     // Cargo brings the old lockfile up to date, and that isn't the checkout's.
     ws.reset();
@@ -951,6 +985,220 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
         ws.write(&format!("{name}/NOTES.md"), "x\n");
     }
     assert!(!run().contains("tree"));
+}
+
+#[test]
+fn affected_still_fails_what_fails_without_the_crates_that_share_a_dependency() {
+    let root = "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"third\"]\nexclude = [\"vendor\"]\nresolver = \"3\"\n";
+    let on = |dep: &str, features: &str| format!("{dep} = {{ path = \"../vendor/{dep}\", features = [{features}] }}\n");
+    let ws = Ws::with_shared("shared-own");
+    ws.write("Cargo.toml", root);
+    ws.write("base/Cargo.toml", &package("base", &format!("[dependencies]\n{}{}", on("dep", "\"loud\""), on("extra", ""))));
+    ws.write("lone/src/lib.rs", "");
+    ws.write("third/Cargo.toml", &uses("third", "extra", "\"more\""));
+    ws.lock();
+    ws.commit("loud");
+    let fails = |ws: &Ws, step: &str| {
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(last(&err).starts_with(&format!("one-unit: FAILED: affected main: {step} (")), "{err}");
+        assert!(!err.contains("features changed") && !err.contains("again with"), "{err}");
+    };
+
+    // `base` uses a feature without asking for it, and `third`, which the change has nothing to do with, asks for it.
+    ws.write("base/Cargo.toml", &package("base", &format!("[dependencies]\n{}{}", on("dep", ""), on("extra", ""))));
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    extra::more();\n    42\n}\n");
+    assert!(ws.check_all());
+    fails(&ws, "clippy base, app");
+
+    // The same, and `lone` asks, which the change does reach.
+    ws.reset();
+    ws.write("base/Cargo.toml", &uses("base", "dep", "\"loud\", \"more\""));
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    dep::more();\n    42\n}\n");
+    ws.write("lone/Cargo.toml", &uses("lone", "dep", "\"more\""));
+    ws.lock();
+    ws.commit("lone asks");
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    assert!(ws.check_all());
+    fails(&ws, "clippy base, app");
+
+    // A test that fails only the first time.
+    let ran = ws.root.join("ran");
+    let racy = format!("#[test]\nfn racy() {{\n    assert!(std::fs::create_dir({:?}).is_err());\n}}\n", ran.to_str().unwrap());
+    ws.write("base/src/lib.rs", &format!("pub fn answer() -> u32 {{\n    42\n}}\n\n{racy}"));
+    fails(&ws, "test base");
+    assert!(ran.is_dir());
+}
+
+#[test]
+fn affected_downloads_what_the_change_replaced() {
+    let ws = Ws::with_shared("shared-download");
+    let on = |name: &str| format!("[dependencies]\nmid = {{ git = \"file://{}/{name}\" }}\n", ws.root.display());
+    for name in ["old", "new"] {
+        repository(&ws.root.join(name), "");
+        publish(&ws.root.join(name), &package("mid", ""));
+    }
+    let lock = || {
+        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cargo.arg("generate-lockfile").current_dir(&ws.dir).env("CARGO_HOME", ws.root.join("cargo-home"));
+        assert!(cargo.status().unwrap().success());
+    };
+    ws.write("base/Cargo.toml", &package("base", &on("old")));
+    lock();
+    ws.commit("old");
+    ws.write("base/Cargo.toml", &package("base", &on("new")));
+    lock();
+
+    let run = || {
+        // As on a machine that never had the old one.
+        fs::remove_dir_all(ws.root.join("cargo-home")).unwrap();
+        let (code, err) = ws.affected_with(".", &["main"], &[("CARGO_NET_RETRY", "0")]);
+        assert!(err.contains("cargo downloads the packages it misses\n"), "{err}");
+        (code, err)
+    };
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+    // It has it now.
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("downloads"), "{err}");
+
+    fs::rename(ws.root.join("old"), ws.root.join("away")).unwrap();
+    let (code, err) = run();
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("can't tell, the features before the change can't be read"), "{err}");
+}
+
+#[test]
+fn affected_reads_the_old_features_with_all_that_is_above_the_repository() {
+    // `lone` uses a crate outside the repository that takes its version from a workspace of its own.
+    let ws = Ws::with_shared("shared-above");
+    let other = |path: &str, text: &str| {
+        let path = ws.root.join("other").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    other("Cargo.toml", "[workspace]\nmembers = [\"lib\"]\n\n[workspace.package]\nversion = \"0.0.0\"\n");
+    other("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion.workspace = true\nedition = \"2024\"\n");
+    other("lib/src/lib.rs", "");
+    let both = "[dependencies]\ndep = { path = \"../vendor/dep\" }\nlib = { path = \"../../other/lib\" }\n";
+    ws.write("lone/Cargo.toml", &package("lone", both));
+    ws.lock();
+    ws.commit("outside");
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("one-unit: features changed of dep, used by app, lone\n"), "{err}");
+
+    // The repository is a part of a workspace around it.
+    ws.reset();
+    fs::remove_file(ws.dir.join("Cargo.lock")).unwrap();
+    let root = fs::read_to_string(ws.dir.join("Cargo.toml")).unwrap();
+    fs::remove_file(ws.dir.join("Cargo.toml")).unwrap();
+    let root = ["base", "app", "lone", "third", "vendor"].iter().fold(root, |root, name| root.replace(name, &format!("ws/{name}")));
+    fs::write(ws.root.join("Cargo.toml"), root.replace("exclude = [", "exclude = [\"other\", ")).unwrap();
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo.arg("generate-lockfile").current_dir(ws.dir.join("base")).env("CARGO_HOME", ws.root.join("cargo-home"));
+    assert!(cargo.status().unwrap().success());
+    ws.commit("a part");
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let lock = || (fs::read(ws.root.join("Cargo.lock")).unwrap(), fs::metadata(ws.root.join("Cargo.lock")).unwrap().modified().unwrap());
+    let before = lock();
+    let (code, err) = ws.affected_in("base", &["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("one-unit: features changed of dep, used by app, lone\n"), "{err}");
+    assert!(lock() == before, "the copy led to the lockfile itself");
+}
+
+#[test]
+fn affected_reads_the_old_features_through_a_link_that_the_change_repoints() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::with_shared("shared-link");
+    // What `linked` led to asked for the feature that `lone` relies on.
+    for (dir, features) in [("one", "\"more\""), ("two", "")] {
+        ws.write(&format!("vendor/{dir}/Cargo.toml"), &uses("linked", "dep", features).replace("../vendor", "../../vendor"));
+        ws.write(&format!("vendor/{dir}/src/lib.rs"), "");
+    }
+    ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"third\", \"link/*\"]\nexclude = [\"vendor\"]\nresolver = \"3\"\n",
+    );
+    fs::create_dir(ws.dir.join("link")).unwrap();
+    symlink("../vendor/one", ws.dir.join("link/linked")).unwrap();
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    ws.write("lone/src/lib.rs", "pub fn run() {\n    dep::more()\n}\n");
+    ws.lock();
+    ws.commit("a link");
+    assert!(ws.check_all());
+
+    fs::remove_file(ws.dir.join("link/linked")).unwrap();
+    symlink("../vendor/two", ws.dir.join("link/linked")).unwrap();
+    ws.write("third/Cargo.toml", &package("third", "[package.metadata.x]\ny = 1\n"));
+    assert!(!ws.check_all());
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, linked, lone ("), "{err}");
+}
+
+#[test]
+fn affected_lints_a_dependent_again_when_the_whole_workspace_gives_it_other_features() {
+    let ws = Ws::with_shared("shared-again");
+    let dep = fs::read_to_string(ws.dir.join("vendor/dep/src/lib.rs")).unwrap();
+    ws.write("vendor/dep/src/lib.rs", &format!("{dep}#[cfg(any(feature = \"loud\", not(feature = \"more\")))]\npub fn either() {{}}\n"));
+    ws.write("base/Cargo.toml", &uses("base", "dep", "\"loud\""));
+    ws.write("lone/Cargo.toml", &uses("lone", "dep", "\"more\""));
+    ws.write("lone/src/lib.rs", "");
+    let both = "[dependencies]\nbase = { path = \"../base\" }\ndep = { path = \"../vendor/dep\" }\n";
+    ws.write("app/Cargo.toml", &package("app", both));
+    // `cargo test` doesn't build it.
+    ws.write("app/benches/either.rs", "#[test]\nfn either() {\n    dep::either();\n}\n");
+    ws.lock();
+    ws.commit("either");
+    // With `base`, `dep` has no feature. With `lone` it has `more`, and without `loud` that is one too many.
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, lone ("), "{err}");
+}
+
+#[test]
+fn affected_keeps_the_features_for_build_scripts_apart() {
+    let ws = Ws::with_shared("shared-host");
+    let build = |features: &str| format!("[build-dependencies]\ndep = {{ path = \"../vendor/dep\", features = [{features}] }}\n");
+    for name in ["base", "third"] {
+        ws.write(&format!("{name}/build.rs"), "fn main() {}\n");
+    }
+    ws.write("third/Cargo.toml", &package("third", &build("")));
+    ws.write("lone/src/lib.rs", "pub fn run() {\n    dep::more()\n}\n");
+    ws.lock();
+    ws.commit("a build script");
+    assert!(ws.check_all());
+
+    // `more` is now what the host's build has, and not the target's.
+    ws.write("base/Cargo.toml", &package("base", &build("\"more\"")));
+    assert!(!ws.check_all());
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, base, lone, third ("), "{err}");
+}
+
+#[test]
+fn affected_removes_the_copy_of_an_interrupted_run_and_no_other() {
+    let ws = Ws::with_shared("shared-left");
+    let temp = ws.root.join("temp");
+    let [left, going] = ["left", "going"].map(|name| temp.join(format!("one-unit-before-{name}")));
+    for dir in [&left, &going] {
+        fs::create_dir_all(dir.join("disk")).unwrap();
+        fs::write(dir.join("lock"), "").unwrap();
+        std::os::unix::fs::symlink(ws.dir.join("lone"), dir.join("disk/lone")).unwrap();
+    }
+    let lock = fs::File::open(going.join("lock")).unwrap();
+    lock.lock().unwrap();
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let (code, err) = ws.affected_with(".", &["main"], &[("TMPDIR", temp.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>(), [going]);
+    assert!(ws.dir.join("lone/Cargo.toml").is_file());
 }
 
 #[test]

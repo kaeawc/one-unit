@@ -172,21 +172,22 @@ The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and nar
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
-When a `Cargo.toml` or `Cargo.lock` changed, the features each package has in a build of the whole workspace are compared
-with the merge base too. Every member that uses a package that gained or lost one counts as changed: it may rely on a
-feature that only the changed crate asked for.
+When these steps passed and a `Cargo.toml` or `Cargo.lock` changed, the features each package has in a build of the whole
+workspace are compared with the merge base too. Every other member that uses a package that gained or lost one may rely on a
+feature that only the changed crate asked for, so clippy and the tests run for it, in steps of their own:
 
 ```console
 one-unit: features changed of serde, used by b
 ```
 
-The old features come from `cargo tree` on a copy of the merge base in the temporary directory, which is mostly links to
-your checkout. It downloads nothing. If it can't be read, a pass is 125: the merge base doesn't load, a path crate outside
-the repository is gone, or a package was never downloaded (`cargo fetch` at the merge base gets it).
+Those steps also take in the changed crates when nobody else asks for the feature. Such a member can rely on a feature that a
+third crate asks for as well. So when one of these steps fails, it runs again with every member that uses a package the step
+built with other features than the whole workspace does, and it is a failure if that fails too. The first steps are never tried
+again.
 
-A member found this way can also rely on a feature that a third crate asks for. So when a step with such a member fails, it
-runs again with every member that uses a package the step built with other features than the whole workspace does. It is a
-failure if that fails too. Those members are linted, or their tests run, with it.
+The old features come from `cargo tree` on a copy of the merge base in the temporary directory, which is mostly links to
+your checkout. When it needs packages that this machine doesn't have, such as the old version after a bump, cargo downloads
+them. If it still can't be read, because the merge base doesn't load or there is no network, a pass is 125.
 
 It is a fast check before CI, not a replacement for it.
 
@@ -255,9 +256,10 @@ git bisect run one-unit test rb::e2e serves_http
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
-  can hide a crate or a file that nothing checked.
+  can hide a crate or a file that nothing checked, or a feature that changed.
 - `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
-  a dependent, or in a member that a checked crate uses, fails too, as it does in `cargo clippy --workspace`.
+  a dependent, or in a member that a checked crate uses, fails too, as it does in `cargo clippy --workspace`. So does one, or a
+  test that failed before, in a member that is there because of its features.
 - Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
 
 ## License

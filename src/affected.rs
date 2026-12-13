@@ -41,8 +41,6 @@ pub(crate) struct Narrowed {
     pub(crate) files: Vec<PathBuf>,
     /// Nodes that are different although no file of ours in them changed. By index.
     pub(crate) seeds: BTreeSet<usize>,
-    /// Nodes that the whole workspace builds with other features than before the change. By index.
-    pub(crate) features: BTreeSet<usize>,
 }
 
 impl Narrowed {
@@ -84,8 +82,6 @@ impl Narrowed {
 pub(crate) struct Plan {
     /// Members with a changed file, or that use a package a narrowed file changed: nothing else tests it.
     pub(crate) changed: Vec<Krate>,
-    /// Those of `changed` that are there only for a package whose features changed.
-    pub(crate) found: Vec<Krate>,
     /// Members that use a changed package, and are not changed themselves.
     pub(crate) dependents: Vec<Krate>,
     /// Configuration that can break members it isn't in.
@@ -159,15 +155,11 @@ pub(crate) fn plan(
         }
     }
 
-    let reached = |seeds: &BTreeSet<usize>| (seeds | &users_of(nodes, seeds)).into_iter().filter(|&i| nodes[i].member);
-    touched.extend(reached(&narrowed.seeds));
-    let found = &reached(&narrowed.features).collect() - &touched;
-    touched.extend(&found);
+    touched.extend((&narrowed.seeds | &users_of(nodes, &narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
     let dependents = &users_of(nodes, &touched) - &touched;
 
     Plan {
         changed: members(nodes, touched).into_iter().collect(),
-        found: members(nodes, found).into_iter().collect(),
         dependents: members(nodes, dependents).into_iter().collect(),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
@@ -211,11 +203,9 @@ pub(crate) fn refeatured(nodes: &[Node], one: &Features, other: &Features) -> BT
     (0..nodes.len()).filter(|&i| is(&nodes[i])).collect()
 }
 
-/// The members that decide the features of a package that `step` doesn't build as `whole`, the whole workspace, does: all
-/// that use it, and itself. Whoever asks for a feature of a package uses it.
-pub(crate) fn askers(nodes: &[Node], step: &Features, whole: &Features) -> BTreeSet<Krate> {
-    let short = refeatured(nodes, step, whole);
-    members(nodes, &short | &users_of(nodes, &short))
+/// The members that use one of these packages, or are one. Whoever asks for a feature of a package is among them.
+pub(crate) fn who_uses(nodes: &[Node], packages: &BTreeSet<usize>) -> BTreeSet<Krate> {
+    members(nodes, packages | &users_of(nodes, packages))
 }
 
 /// The package whose directory is the deepest one containing `path`.
@@ -557,7 +547,7 @@ mod tests {
 
     /// What `cargo tree` says: each package with its features.
     fn features(of: &[(&str, &str)]) -> Features {
-        of.iter().map(|&(name, features)| (format!("{name} v0.0.0"), BTreeSet::from([features.to_owned()]))).collect()
+        of.iter().map(|&(name, features)| (format!("{name} v0.0.0"), features.to_owned())).collect()
     }
 
     #[test]
@@ -569,27 +559,13 @@ mod tests {
             ("b", Some("b"), true, &[("serde", false)]),
             ("user", Some("user"), true, &[("b", false)]),
             ("lone", Some("lone"), true, &[("log", false)]),
+            ("tests", Some("tests"), true, &[("serde", true)]),
         ]);
         let now = features(&[("serde", "std"), ("log", ""), ("new", "x")]);
         let refeatured = refeatured(&nodes, &now, &features(&[("serde", "derive,std"), ("log", ""), ("gone", "x")]));
         assert_eq!(refeatured, BTreeSet::from([0]));
-        let narrowed = Narrowed { features: refeatured, ..Narrowed::default() };
-        let p = plan(Path::new("/w"), &nodes, &[PathBuf::from("/w/a/Cargo.toml")], &narrowed, &[], &[]);
-        assert_eq!((names(&p), strs(&p.found)), ((vec!["a", "b", "user"], vec![]), vec!["b", "user"]));
-    }
-
-    #[test]
-    fn who_uses_what_a_step_builds_with_other_features_is_asked() {
-        let nodes = graph(&[
-            ("serde", None, false, &[]),
-            ("log", None, false, &[]),
-            ("b", Some("b"), true, &[("serde", false), ("log", false)]),
-            ("c", Some("c"), true, &[("log", true)]),
-            ("lone", Some("lone"), true, &[("serde", false)]),
-        ]);
-        let whole = features(&[("serde", ""), ("log", "std")]);
-        let names = |step| askers(&nodes, &step, &whole).into_iter().map(|k| k.name).collect::<Vec<_>>();
-        assert_eq!(names(features(&[("serde", ""), ("log", "")])), ["b", "c"]);
-        assert_eq!(names(features(&[("serde", ""), ("log", "std")])), [""; 0]);
+        assert_eq!(strs(&Vec::from_iter(who_uses(&nodes, &refeatured))), ["a", "b", "tests", "user"]);
+        assert_eq!(strs(&Vec::from_iter(who_uses(&nodes, &BTreeSet::from([3])))), ["b", "user"]);
+        assert!(who_uses(&nodes, &BTreeSet::new()).is_empty());
     }
 }
