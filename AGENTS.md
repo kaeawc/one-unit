@@ -2,6 +2,15 @@
 
 Runs one test, or lints one crate, and says whether it passed.
 
+## Map
+
+- `src/unit.rs`: what to run (`Unit`), and the verdict from the test harness's output (`Tally`). No I/O.
+- `src/main.rs`: commands; runs cargo and passes its output through.
+- `tests/fixture/`: a crate with a test of each kind (passes, fails, ignored, aborts). It is its own workspace.
+
+The exit codes are the interface: 125 means "no answer" and never 0. Add a case to `tests/cli.rs` for each new
+way to have no answer.
+
 ## Rules
 
 - Work on a branch and open a pull request. Never push to `main`.
@@ -33,3 +42,8 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Next
+
+1. `affected <base>`: run `clippy` and the tests of each changed crate, and type-check the crates that use them.
+2. Call rustc directly when cargo's own planning is what takes the time (thousands of crates).

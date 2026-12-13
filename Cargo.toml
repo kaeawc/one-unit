@@ -9,6 +9,7 @@ repository = "https://github.com/kaeawc/one-unit"
 publish = false
 
 [dependencies]
+anyhow = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
 [lints.rust]
@@ -30,6 +31,7 @@ must_use_candidate = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 needless_pass_by_value = "allow"
+format_push_string = "allow"
 
 [profile.dev]
 debug = "line-tables-only"

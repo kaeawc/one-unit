@@ -1,0 +1,11 @@
+# A crate with one test of each kind, for tests/cli.rs.
+[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+broken = []
+
+[workspace]
