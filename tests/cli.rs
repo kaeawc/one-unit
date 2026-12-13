@@ -732,9 +732,15 @@ fn affected_wont_pass_a_changed_file_behind_a_feature_that_is_off() {
 #[test]
 fn affected_wont_pass_a_changed_file_only_a_dependent_turns_on() {
     let ws = Ws::new("untested");
-    ws.write("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\npg = []\n");
+    ws.write(
+        "base/Cargo.toml",
+        "[package]\nname = \"base\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\npg = []\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\ntest = false\n",
+    );
     ws.write("base/src/lib.rs", "#[cfg(feature = \"pg\")]\nmod pg;\npub fn answer() -> u32 {\n    42\n}\n");
     ws.write("base/src/pg.rs", "");
+    // It has no tests, so that it compiles the file too says nothing about the library's tests.
+    ws.write("base/src/tool.rs", "#[cfg(feature = \"pg\")]\nmod pg;\nfn main() {}\n");
     ws.write("base/benches/speed.rs", "fn main() {}\n");
     ws.write("base/examples/my-ex.rs", "fn main() {}\n");
     ws.write(

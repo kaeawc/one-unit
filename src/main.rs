@@ -229,8 +229,11 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
             let (status, built) = compile(no_run)?;
             if status.success() {
-                let same = |a: &&Artifact| built.iter().all(|b| a.no_tests || a.package != b.package || a.features == b.features);
-                untested = repo::unread(&root, &plan.sources, &linted.iter().filter(same).chain(&built).collect::<Vec<_>>());
+                // Named: a file that clippy read with other features than the tests have, and that no test read.
+                let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
+                let others = repo::unread(&root, &plan.sources, &linted.iter().filter(other).collect::<Vec<_>>());
+                untested = repo::unread(&root, &plan.sources, &built.iter().collect::<Vec<_>>());
+                untested.retain(|file| !others.contains(file));
                 cmd.status().context("start cargo")?
             } else {
                 status
