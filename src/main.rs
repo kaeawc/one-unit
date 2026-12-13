@@ -65,7 +65,7 @@ enum Cmd {
         /// working tree.
         base: String,
         /// A file, or everything under a directory, that can't affect any crate: a path from the git
-        /// top level that is in no crate. Repeatable.
+        /// top level, in no crate or in one cargo doesn't load. Repeatable.
         #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         ignore: Vec<String>,
     },
