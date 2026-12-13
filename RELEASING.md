@@ -26,11 +26,13 @@ Before anything is published, the run repeats CI at the merged commit and builds
 
 ## When a release fails
 
-- **No tag yet:** nothing is out. Rerun the failed jobs of the same run. If the code is at fault, fix it with a
-  pull request that also raises the version. To give up, revert the version change. Until one of these is done, the
-  next change to `Cargo.toml` on `main` releases the version.
-- **Tagged, but not on crates.io:** rerun the failed `crates-io` job. It does nothing if the version is
-  already there.
+Rerun only the failed jobs of the same run, within 30 days: `gh run rerun <run id> --failed`. Never rerun all of
+them: once the tag exists, that run skips crates.io.
+
+- **No tag yet:** nothing is out. If a rerun doesn't help, fix the code with a pull request that also raises the
+  version, or revert the version change to give up. Don't leave it: until then, any merge that touches
+  `Cargo.toml` or `release.yml`, even a dependency update, releases the version.
+- **Tagged, but not on crates.io:** the rerun publishes it, and does nothing if it is already there.
 - **A bad version is out:** release a fixed one. Tags and published versions never change. The owner can
   `cargo yank` the bad one, which keeps new projects from picking it up.
 
@@ -38,9 +40,9 @@ Before anything is published, the run repeats CI at the merged commit and builds
 
 Once, by the owner:
 
-1. On GitHub, protect `main` and tags with the same rules as the other tools, and add an environment called
-   `crates-io` that only `main` can use.
-2. Merge version 0.1.0. The run makes the GitHub release, and only warns about crates.io: trusted publishing can't
+1. Before the release files are merged: on GitHub, protect `main` and tags with the same rules as the other
+   tools, and add an environment called `crates-io` that only `main` can use.
+2. Merge them with version 0.1.0. The run makes the GitHub release, and only warns about crates.io: trusted publishing can't
    create a crate.
 3. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.
    Revoke it afterwards.
