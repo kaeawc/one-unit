@@ -13,6 +13,7 @@ use std::time::Instant;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+use affected::Krate;
 use unit::{Tally, Unit, Verdict};
 
 #[derive(Parser)]
@@ -59,7 +60,7 @@ enum Cmd {
         #[arg(last = true)]
         cargo: Vec<OsString>,
     },
-    /// Check what a change touched: clippy and test its crates, then check the crates that use them.
+    /// Check what a change touched: clippy its crates and the crates that use them, then test its crates.
     Affected {
         /// A commit, branch or tag; the change is everything since its merge base with HEAD, and the
         /// working tree.
@@ -147,24 +148,27 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
     Ok(if known.success() { Verdict::Failed } else { Verdict::Unknown("no such crate, or the workspace doesn't load") })
 }
 
-/// Clippy and test the changed crates, then check their dependents; the first step to fail ends it.
+/// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it.
 /// A passing run still says so when a changed file is one that no step covers.
 fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
     let (root, nodes) = repo::workspace()?;
-    let changed = repo::changed_files(&top, base)?;
-    anyhow::ensure!(!changed.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+    let files = repo::changed_files(&top, base)?;
+    anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
 
     let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
-    let plan = affected::plan(&root, &nodes, &changed, &repo::manifest_dirs(&top, &changed), &ignore);
+    let plan = affected::plan(&root, &nodes, &files, &repo::manifest_dirs(&top, &files), &ignore);
     let shown =
         |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
     if !plan.outside.is_empty() {
         eprintln!("one-unit: not in any crate: {}", shown(&plan.outside.iter().map(PathBuf::as_path).collect::<Vec<_>>()));
     }
 
-    let steps = [("clippy", &plan.changed), ("test", &plan.changed), ("check", &plan.dependents)];
+    let names = |crates: &[&Krate]| crates.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ");
+    let (changed, dependents): (Vec<_>, Vec<_>) = (plan.changed.iter().collect(), plan.dependents.iter().collect());
+    // Clippy type-checks the dependents too, and in one run, so nothing is built a second time for them.
+    let steps = [("clippy", [&changed[..], &dependents].concat()), ("test", changed.clone())];
     anyhow::ensure!(
         !plan.changed.is_empty() || !plan.dependents.is_empty(),
         "can't tell, no changed file belongs to a crate{}",
@@ -176,12 +180,8 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
     );
     for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
         let mut cmd = cargo();
-        match verb {
-            "clippy" => cmd.args(["clippy", "--all-targets"]),
-            "test" => cmd.args(["test", "--no-fail-fast"]),
-            _ => cmd.args(["check", "--all-targets"]),
-        };
-        cmd.args(crates.iter().flat_map(|name| ["-p", name]));
+        cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
+        cmd.args(crates.iter().flat_map(|k| ["-p", &k.id]));
         if verb == "clippy" {
             // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
             cmd.args(["--", "-D", "warnings"]);
@@ -196,16 +196,16 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
                 let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
             }
-            return Ok((Verdict::Failed, format!("affected {base}: {verb} {}", crates.join(", "))));
+            return Ok((Verdict::Failed, format!("affected {base}: {verb} {}", names(&crates))));
         }
     }
 
     let mut ran = Vec::new();
     if !plan.changed.is_empty() {
-        ran.push(format!("clippy and test {}", plan.changed.join(", ")));
+        ran.push(format!("clippy and test {}", names(&changed)));
     }
     if !plan.dependents.is_empty() {
-        ran.push(format!("check {}", plan.dependents.join(", ")));
+        ran.push(format!("clippy {}", names(&dependents)));
     }
     let ran = format!("affected {base}: {}", ran.join("; "));
     let unchecked = plan.unchecked();

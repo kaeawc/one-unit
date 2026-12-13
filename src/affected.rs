@@ -3,9 +3,16 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Krate {
+    pub(crate) name: String,
+    pub(crate) id: String,
+}
+
 /// A package in cargo's resolved graph.
 pub(crate) struct Node {
-    pub(crate) name: String,
+    pub(crate) krate: Krate,
     /// Where its files are. Only packages by path have one: members, and path crates outside the workspace.
     pub(crate) dir: Option<PathBuf>,
     pub(crate) member: bool,
@@ -24,9 +31,9 @@ pub(crate) struct Dep {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
     /// Members with a changed file.
-    pub(crate) changed: Vec<String>,
+    pub(crate) changed: Vec<Krate>,
     /// Members that use a changed package, and are not changed themselves.
-    pub(crate) dependents: Vec<String>,
+    pub(crate) dependents: Vec<Krate>,
     /// Configuration that can break members it isn't in.
     pub(crate) workspace_wide: Vec<PathBuf>,
     /// Changed paths in a path crate that is not a member: nothing runs its tests.
@@ -106,12 +113,12 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], manifests: 
         }
     }
 
-    let names = |set: BTreeSet<usize>| -> Vec<String> {
-        set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].name.clone()).collect::<BTreeSet<_>>().into_iter().collect()
+    let members = |set: BTreeSet<usize>| -> Vec<Krate> {
+        set.into_iter().filter(|&i| nodes[i].member).map(|i| nodes[i].krate.clone()).collect::<BTreeSet<_>>().into_iter().collect()
     };
     Plan {
-        changed: names(touched),
-        dependents: names(dependents),
+        changed: members(touched),
+        dependents: members(dependents),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
         unloaded: unloaded.into_iter().collect(),
@@ -159,7 +166,7 @@ mod tests {
         specs
             .iter()
             .map(|&(name, dir, member, deps)| Node {
-                name: name.into(),
+                krate: Krate { name: name.into(), id: format!("{name}@0") },
                 dir: dir.map(|d| Path::new("/w").join(d)),
                 member,
                 deps: deps.iter().map(|&(used, dev)| Dep { to: index(used), dev }).collect(),
@@ -189,8 +196,8 @@ mod tests {
         (strs(&plan.changed), strs(&plan.dependents))
     }
 
-    fn strs(v: &[String]) -> Vec<&str> {
-        v.iter().map(String::as_str).collect()
+    fn strs(v: &[Krate]) -> Vec<&str> {
+        v.iter().map(|k| k.name.as_str()).collect()
     }
 
     fn files(v: &[PathBuf]) -> Vec<&str> {

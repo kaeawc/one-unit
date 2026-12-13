@@ -37,7 +37,7 @@ Tests are named the way nextest prints them, so you can paste from a CI log.
 
 ```console
 $ one-unit affected origin/main
-one-unit: passed: affected origin/main: clippy and test core; check app (0.80 s)
+one-unit: passed: affected origin/main: clippy and test core; clippy app (0.80 s)
 ```
 
 The change is every file that differs between the merge base of the base and `HEAD`, and the working tree:
@@ -46,9 +46,8 @@ the package whose directory is the deepest one containing it; a path git reports
 submodule, an embedded repository) touches every package below it. Then, stopping at the first step that
 fails:
 
-1. `cargo clippy --all-targets -p <changed>... -- -D warnings`
+1. `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
 2. `cargo test --no-fail-fast -p <changed>...`
-3. `cargo check --all-targets -p <dependents>...`, skipped when there are none
 
 Dependents are the members that use a changed crate in cargo's resolved graph for this platform, transitively,
 through `[patch]` and path crates outside the workspace as well. A dev-dependency edge adds its crate but goes
@@ -102,13 +101,17 @@ git bisect run one-unit test rb::e2e serves_http
 - Only tests using Rust's standard harness.
 - `affected` uses default features and this platform, and takes no cargo arguments: a feature one crate has and
   a dependent lacks would read as a failure. It needs `git` on `PATH`.
-- `affected` type-checks dependents; their tests don't run.
+- `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
+  sees, under `#[cfg(not(clippy))]`, isn't checked.
+- Cargo gives a crate every feature that any crate in the same step asks for, as it does for the whole workspace.
+  So `affected` doesn't notice a feature that one of them forgot to ask for, or a warning in code that is only
+  there while a feature is off.
 - `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
   `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
   can hide a crate or a file that nothing checked.
 - `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
-  a member that a changed crate uses fails too, as it does in `cargo clippy -p`.
+  a dependent, or in a member that a checked crate uses, fails too, as it does in `cargo clippy --workspace`.
 - Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
 
 ## License
