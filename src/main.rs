@@ -1,9 +1,12 @@
 //! Runs one test, or lints one crate, and says whether it passed.
 
+mod affected;
+mod repo;
 mod unit;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
@@ -17,8 +20,8 @@ use unit::{Tally, Unit, Verdict};
     name = "one-unit",
     version,
     about,
-    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test or crate, or \
-                  it didn't build). `git bisect run` skips a commit on 125."
+    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test or crate, it \
+                  didn't build, or `affected` has nothing to vouch for). `git bisect run` skips a commit on 125."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -55,6 +58,16 @@ enum Cmd {
         feature: String,
         #[arg(last = true)]
         cargo: Vec<OsString>,
+    },
+    /// Check what a change touched: clippy and test its crates, then check the crates that use them.
+    Affected {
+        /// A commit, branch or tag; the change is everything since its merge base with HEAD, and the
+        /// working tree.
+        base: String,
+        /// A file, or everything under a directory, that can't affect any crate: a path from the git
+        /// top level, in no crate or in one cargo doesn't load. Repeatable.
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        ignore: Vec<String>,
     },
 }
 
@@ -93,11 +106,12 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
             Ok((check(cmd, &package)?, format!("feature {package}/{feature}")))
         }
+        Cmd::Affected { base, ignore } => affected(&base, &ignore),
     }
 }
 
 /// The cargo that started us (`cargo run`), else the one on `PATH`.
-fn cargo() -> Command {
+pub(crate) fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
@@ -131,4 +145,70 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
     }
     let known = cargo().args(["pkgid", "-p", package]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
     Ok(if known.success() { Verdict::Failed } else { Verdict::Unknown("no such crate, or the workspace doesn't load") })
+}
+
+/// Clippy and test the changed crates, then check their dependents; the first step to fail ends it.
+/// A passing run still says so when a changed file is one that no step covers.
+fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> {
+    let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
+    // First: resolving can rewrite `Cargo.lock`, which is then a change.
+    let (root, nodes) = repo::workspace()?;
+    let changed = repo::changed_files(&top, base)?;
+    anyhow::ensure!(!changed.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+
+    let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
+    let plan = affected::plan(&root, &nodes, &changed, &repo::manifest_dirs(&top, &changed), &ignore);
+    let shown =
+        |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
+    if !plan.outside.is_empty() {
+        eprintln!("one-unit: not in any crate: {}", shown(&plan.outside.iter().map(PathBuf::as_path).collect::<Vec<_>>()));
+    }
+
+    let steps = [("clippy", &plan.changed), ("test", &plan.changed), ("check", &plan.dependents)];
+    anyhow::ensure!(
+        !plan.changed.is_empty() || !plan.dependents.is_empty(),
+        "can't tell, no changed file belongs to a crate{}",
+        if plan.workspace_wide.is_empty() {
+            String::new()
+        } else {
+            format!(" (workspace-wide: {})", shown(&plan.workspace_wide.iter().map(PathBuf::as_path).collect::<Vec<_>>()))
+        }
+    );
+    for (verb, crates) in steps.into_iter().filter(|(_, crates)| !crates.is_empty()) {
+        let mut cmd = cargo();
+        match verb {
+            "clippy" => cmd.args(["clippy", "--all-targets"]),
+            "test" => cmd.args(["test", "--no-fail-fast"]),
+            _ => cmd.args(["check", "--all-targets"]),
+        };
+        cmd.args(crates.iter().flat_map(|name| ["-p", name]));
+        if verb == "clippy" {
+            // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
+            cmd.args(["--", "-D", "warnings"]);
+        }
+        let status = cmd.status().context("start cargo")?;
+        if !status.success() {
+            // Cargo that never got to compile is not a crate that failed.
+            // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
+            let killed = status.code().is_none() || (verb == "clippy" && status.code() == Some(255));
+            anyhow::ensure!(!killed, "can't tell, cargo was killed ({verb})");
+            if verb == "clippy" {
+                let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+                anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
+            }
+            return Ok((Verdict::Failed, format!("affected {base}: {verb} {}", crates.join(", "))));
+        }
+    }
+
+    let mut ran = Vec::new();
+    if !plan.changed.is_empty() {
+        ran.push(format!("clippy and test {}", plan.changed.join(", ")));
+    }
+    if !plan.dependents.is_empty() {
+        ran.push(format!("check {}", plan.dependents.join(", ")));
+    }
+    let ran = format!("affected {base}: {}", ran.join("; "));
+    let unchecked = plan.unchecked();
+    anyhow::ensure!(unchecked.is_empty(), "can't tell, {} changed and no step covers it ({ran})", shown(&unchecked));
+    Ok((Verdict::Passed, ran))
 }
