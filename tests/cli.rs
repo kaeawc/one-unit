@@ -283,7 +283,7 @@ fn affected_cant_tell_outside_a_git_repository() {
 #[test]
 fn affected_wont_vouch_for_what_a_workspace_wide_file_could_break() {
     let ws = Ws::new("wide");
-    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n# x\n");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n\n[profile.dev]\ndebug = 1\n");
     ws.write("clippy.toml", "");
     ws.write("lone/src/lib.rs", "// x\n");
     let (code, err) = ws.affected(&["main"]);
@@ -383,7 +383,7 @@ fn affected_wont_pass_a_changed_file_no_step_covers() {
     assert_eq!(ws.affected_in("rust", &["main", "--ignore", ""]).0, Some(2));
 
     // Not to a workspace-wide file.
-    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n# x\n");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n\n[profile.dev]\ndebug = 1\n");
     let (code, err) = ws.affected_in("rust", &["main", "--ignore", "docs", "--ignore", "scripts", "--ignore", "rust"]);
     assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("rust/Cargo.toml"), "{err}");
@@ -415,17 +415,132 @@ fn affected_reads_configuration_wherever_cargo_does() {
     }
 }
 
+impl Ws {
+    /// Writes the library `dep`, a path crate that isn't in the repository: only `Cargo.lock` shows its version.
+    fn dep(&self, version: &str) {
+        let dir = self.root.join("dep");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = format!("[package]\nname = \"dep\"\nversion = \"{version}\"\nedition = \"2024\"\n\n[features]\nmore = []\n");
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub const VERSION: &str = env!(\"CARGO_PKG_VERSION\");\npub fn more() -> bool {\n    cfg!(feature = \"more\")\n}\n",
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn affected_looks_at_the_lock_file_after_cargo_resolved() {
+fn affected_narrows_the_lock_file_to_the_crates_that_use_what_changed() {
     let ws = Ws::new("lock");
-    // A new edge is a new line in `Cargo.lock`, which cargo writes while it runs.
-    ws.write(
-        "lone/Cargo.toml",
-        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nbase = { path = \"../base\" }\n",
-    );
+    let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{deps}");
+    let lone = manifest("lone", "[dependencies]\ndep = { path = \"../../dep\" }\n");
+    ws.dep("1.0.0");
+    ws.write("lone/Cargo.toml", &lone);
+    ws.write("lone/src/lib.rs", "#[test]\nfn old_enough() {\n    assert!(dep::VERSION < \"2\");\n}\n");
+    ws.lock();
+    ws.commit("dep");
+
+    // `Cargo.lock` is the only change, and cargo writes it while `affected` runs.
+    ws.dep("1.0.1");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+
+    // Its tests ran. Committed on a branch, it is the same change.
+    ws.dep("2.0.0");
+    ws.git(&["switch", "--quiet", "--create", "bump"]);
+    ws.lock();
+    ws.commit("dep 2");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test lone ("), "{err}");
+    ws.git(&["switch", "--quiet", "main"]);
+
+    // A new edge in a member is a change to that member.
+    ws.dep("1.0.0");
+    ws.reset();
+    ws.write("lone/Cargo.toml", &format!("{lone}base = {{ path = \"../base\" }}\n"));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+
+    // A package that isn't in this platform's graph: what used it can't be told, or checked.
+    ws.reset();
+    ws.write("lone/Cargo.toml", &manifest("lone", "[target.'cfg(any())'.dependencies]\ndep = { path = \"../../dep\" }\n"));
+    ws.write("lone/src/lib.rs", "");
+    ws.lock();
+    ws.commit("another platform's");
+    ws.dep("1.0.1");
+    ws.write("lone/src/lib.rs", "// x\n");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(125), "{err}");
-    assert!(last(&err).contains("Cargo.lock"), "{err}");
+    assert!(last(&err).contains("can't tell, Cargo.lock changed and no step covers it"), "{err}");
+
+    // No old one to compare with.
+    ws.reset();
+    ws.git(&["rm", "--quiet", "--cached", "Cargo.lock"]);
+    ws.git(&["commit", "--quiet", "--message", "no lock file"]);
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("can't tell, Cargo.lock changed and no step covers it"), "{err}");
+}
+
+#[test]
+fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependency() {
+    let ws = Ws::new("workspace-deps");
+    let root = |deps: &str, rest: &str| {
+        format!("[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n\n[workspace.dependencies]\n{deps}\n{rest}")
+    };
+    ws.dep("1.0.0");
+    ws.write("Cargo.toml", &root("# One for all.\nlib = { package = \"dep\", path = \"../dep\" }\n", ""));
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dev-dependencies]\nlib.workspace = true\n",
+    );
+    ws.write("lone/src/lib.rs", "#[test]\nfn plain() {\n    assert!(!lib::more());\n}\n");
+    ws.lock();
+    ws.commit("dep");
+
+    // The root manifest is the only change; `Cargo.lock` doesn't show features.
+    ws.write("Cargo.toml", &root("lib = { package = \"dep\", path = \"../dep\", default-features = false }\n", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+
+    ws.write("Cargo.toml", &root("lib = { package = \"dep\", path = \"../dep\", features = [\"more\"] }\n", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: test lone ("), "{err}");
+
+    // Another section as well.
+    ws.write("Cargo.toml", &root("lib = { package = \"dep\", path = \"../dep\" }\n", "[profile.dev]\ndebug = 1\n"));
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("can't tell, Cargo.toml changed and no step covers it"), "{err}");
+
+    // Without a lockfile to compare, what else the change moved doesn't show.
+    ws.reset();
+    let more = root("lib = { package = \"dep\", path = \"../dep\", default-features = false }\n", "");
+    ws.git(&["switch", "--quiet", "--create", "ignored"]);
+    ws.git(&["rm", "--quiet", "--cached", "Cargo.lock"]);
+    ws.write(".gitignore", "Cargo.lock\n");
+    ws.commit("no lock file");
+    ws.write("Cargo.toml", &more);
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("can't tell, no changed file belongs to a crate (workspace-wide: Cargo.toml)"), "{err}");
+    ws.reset();
+    ws.git(&["switch", "--quiet", "main"]);
+
+    // A comment affects nothing, and is nothing to vouch for.
+    ws.reset();
+    ws.write("Cargo.toml", &root("# One for us all.\nlib = { package = \"dep\", path = \"../dep\" }\n", ""));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("no changed file belongs to a crate"), "{err}");
 }
 
 #[test]

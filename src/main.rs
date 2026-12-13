@@ -1,6 +1,7 @@
 //! Runs one test, or lints one crate, and says whether it passed.
 
 mod affected;
+mod deps;
 mod repo;
 mod unit;
 
@@ -154,11 +155,13 @@ fn affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> 
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
     let (root, nodes) = repo::workspace()?;
-    let files = repo::changed_files(&top, base)?;
+    let merge_base = repo::merge_base(&top, base)?;
+    let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
 
     let ignore: Vec<PathBuf> = ignore.iter().map(|p| top.join(p)).collect();
-    let plan = affected::plan(&root, &nodes, &files, &repo::manifest_dirs(&top, &files), &ignore);
+    let narrowed = repo::narrow(&top, &merge_base, &root, &nodes, &files);
+    let plan = affected::plan(&root, &nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &ignore);
     let shown =
         |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
     if !plan.outside.is_empty() {
