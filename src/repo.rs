@@ -1,7 +1,10 @@
-//! The git and cargo facts `affected` starts from. Reads, never writes, except what cargo itself writes.
+//! The git and cargo facts `affected` and `--range` start from, and the worktree `--range` runs in. Nothing else
+//! here writes, except what cargo itself writes.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File, TryLockError};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -9,13 +12,176 @@ use anyhow::Context;
 
 use crate::affected::{Dep, Krate, Narrowed, Node};
 use crate::depinfo::{self, Artifact};
-use crate::{cargo, deps};
+use crate::range::{Commit, Range};
+use crate::{cargo, deps, say};
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).output().context("start git")?;
+    let out = output(Command::new("git").arg("-C").arg(dir), args)?;
+    String::from_utf8(out).context("can't tell, git printed a path that isn't UTF-8")
+}
+
+fn output(git: &mut Command, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let out = git.args(args).stdin(Stdio::null()).output().context("start git")?;
     anyhow::ensure!(out.status.success(), "`git {}` said: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    String::from_utf8(out.stdout).context("can't tell, git printed a path that isn't UTF-8")
+    Ok(out.stdout)
+}
+
+/// What git sets for a hook. With these, git in the worktree of `--range` would act on the user's checkout.
+pub(crate) const GIT_ENV: [&str; 4] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+
+/// Git for `--range`: on the repository `dir` is in, whatever the environment says, and without the user's hooks.
+fn git_alone(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let mut git = Command::new("git");
+    for var in GIT_ENV {
+        git.env_remove(var);
+    }
+    let out = output(git.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null"]), args)?;
+    // Lossy: a commit's subject can be in any encoding.
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The good commit, then every first-parent commit after it up to the bad one.
+pub(crate) fn commits(range: &Range) -> anyhow::Result<Vec<Commit>> {
+    let here = Path::new(".");
+    let resolve = |rev: &str| {
+        git_alone(here, &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])
+            .map(|sha| sha.trim().to_owned())
+            .with_context(|| format!("can't tell, no such commit: {rev}"))
+    };
+    let (good, bad) = (resolve(&range.good)?, resolve(&range.bad)?);
+    anyhow::ensure!(good != bad, "can't tell, {} and {} are the same commit", range.good, range.bad);
+
+    let list = |args: &[&str]| -> anyhow::Result<Vec<Commit>> {
+        let out = git_alone(here, &[&["rev-list", "--first-parent", "--reverse", "--format=%H%x00%h%x00%s"], args].concat())?;
+        // Git puts a line `commit <sha>` before each.
+        let commits = out.lines().skip(1).step_by(2).map(|line| {
+            let mut parts = line.splitn(3, '\0').map(str::to_owned);
+            Some(Commit { sha: parts.next()?, short: parts.next()?, subject: parts.next()? })
+        });
+        commits.collect::<Option<_>>().context("can't tell, git rev-list printed something else")
+    };
+    let mut commits = list(&["--max-count=1", &good])?;
+    commits.extend(list(&[&format!("{good}..{bad}")])?);
+    // Also when the good one was merged in: the commit after it in the list is then not the one that follows it.
+    let parent = commits.get(1).and_then(|next| git_alone(here, &["rev-parse", "--verify", &format!("{}^1", next.sha)]).ok());
+    anyhow::ensure!(
+        parent.is_some_and(|sha| sha.trim() == good),
+        "can't tell, {} isn't a first-parent ancestor of {}",
+        range.good,
+        range.bad
+    );
+    Ok(commits)
+}
+
+/// Where one-unit was started, from the git top level.
+pub(crate) fn prefix() -> anyhow::Result<String> {
+    Ok(git_alone(Path::new("."), &["rev-parse", "--show-prefix"])?.trim_end_matches('\n').to_owned())
+}
+
+/// The folder cargo builds into here.
+pub(crate) fn target_dir() -> anyhow::Result<PathBuf> {
+    let out = cargo()
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("start cargo")?;
+    anyhow::ensure!(out.status.success(), "can't tell, the workspace doesn't load");
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")?;
+    Ok(meta["target_directory"].as_str().context("can't tell, cargo metadata lacks a field")?.into())
+}
+
+/// The worktree `--range` runs in: away from the user's checkout, and gone when this is dropped.
+pub(crate) struct Worktree {
+    pub(crate) dir: PathBuf,
+    /// The folder cargo builds into from there.
+    pub(crate) build: PathBuf,
+    /// Held until the worktree is gone.
+    _locks: [File; 2],
+}
+
+impl Worktree {
+    /// Takes a path that is always the same for this repository and `build`, so that cargo can reuse what it built.
+    pub(crate) fn new(build: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(build).with_context(|| format!("can't tell, can't create {}", build.display()))?;
+        let build = build.canonicalize()?;
+        let repository =
+            PathBuf::from(git_alone(Path::new("."), &["rev-parse", "--git-common-dir"])?.trim_end_matches('\n')).canonicalize()?;
+        let mut hash = DefaultHasher::new();
+        // The build folder too: another checkout of this repository can be running.
+        (repository, &build).hash(&mut hash);
+        // Canonical, as git lists it.
+        #[expect(clippy::disallowed_methods, reason = "below the repository, cargo would read the checkout's own configuration")]
+        let temp = std::env::temp_dir().canonicalize().context("can't tell, no temporary directory")?;
+        let dir = temp.join(format!("one-unit-{:016x}", hash.finish()));
+
+        let lock = |path: PathBuf| {
+            let file = File::options().write(true).create(true).truncate(false).open(&path);
+            let file = file.with_context(|| format!("can't tell, can't open {}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) => Ok(file),
+                Err(TryLockError::WouldBlock) => anyhow::bail!("can't tell, another --range run has {}", path.display()),
+                Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("can't tell, can't lock {}", path.display())),
+            }
+        };
+        // The second, because `cargo clean` removes the first. The first, because two repositories, or two runs with
+        // another TMPDIR, can share a build folder.
+        let locks = [lock(build.join("one-unit.lock"))?, lock(dir.with_extension("lock"))?];
+        Ok(Self { dir, build, _locks: locks })
+    }
+
+    /// Makes the worktree again, for this commit. Every file is then new, so cargo builds the workspace again: it goes by
+    /// the times of the files it knows, and a deleted file, a repointed symlink or one that a macro read would get
+    /// this commit the binary of the one before. And nothing a test wrote there stays, or in `CARGO_TARGET_TMPDIR`.
+    pub(crate) fn check_out(&self, commit: &str) -> anyhow::Result<()> {
+        // With the locks held, one that git lists is ours: the last commit's, or left from a run that was killed.
+        remove(&self.dir)?;
+        anyhow::ensure!(
+            self.dir.symlink_metadata().is_err(),
+            "can't tell, {} is in the way, and isn't a worktree of ours",
+            self.dir.display()
+        );
+        let path = self.dir.to_str().context("can't tell, the temporary directory isn't UTF-8")?;
+        git_alone(Path::new("."), &["worktree", "add", "--detach", path, commit])?;
+
+        // With a target triple, cargo puts it in the triple's folder. It makes it again when it builds the test.
+        let mut tmp = vec![self.build.join("tmp")];
+        for entry in fs::read_dir(&self.build)? {
+            tmp.push(entry?.path().join("tmp"));
+        }
+        for dir in tmp.iter().filter(|dir| dir.is_dir()) {
+            remove_all(dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Worktree {
+    fn drop(&mut self) {
+        if let Err(e) = remove(&self.dir) {
+            say(&format!("{e:#}"));
+        }
+    }
+}
+
+/// Removes a worktree, also one that is half gone. Leaves a directory that git doesn't list alone.
+fn remove(dir: &Path) -> anyhow::Result<()> {
+    let list = git_alone(Path::new("."), &["worktree", "list", "--porcelain"])?;
+    if !list.lines().any(|l| l.strip_prefix("worktree ").is_some_and(|path| Path::new(path) == dir)) {
+        return Ok(());
+    }
+    remove_all(dir)?;
+    // Twice: git locks a worktree while it adds it.
+    git_alone(Path::new("."), &["worktree", "remove", "--force", "--force", &dir.to_string_lossy()])?;
+    Ok(())
+}
+
+fn remove_all(dir: &Path) -> anyhow::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("can't tell, can't remove {}", dir.display())),
+        _ => Ok(()),
+    }
 }
 
 /// The commit the change starts from: the merge base of `base` and `HEAD`.

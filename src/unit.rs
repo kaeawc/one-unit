@@ -70,6 +70,8 @@ impl fmt::Display for Unit {
 pub(crate) enum Verdict {
     Passed,
     Failed,
+    /// It built, and has no test of that name.
+    NoTest,
     /// Nothing ran, so there is no answer; why.
     Unknown(&'static str),
 }
@@ -79,7 +81,7 @@ impl Verdict {
         match self {
             Self::Passed => 0,
             Self::Failed => 1,
-            Self::Unknown(_) => 125,
+            Self::NoTest | Self::Unknown(_) => 125,
         }
     }
 }
@@ -89,6 +91,7 @@ impl fmt::Display for Verdict {
         match self {
             Self::Passed => write!(f, "passed"),
             Self::Failed => write!(f, "FAILED"),
+            Self::NoTest => write!(f, "can't tell, no test has that exact name"),
             Self::Unknown(why) => write!(f, "can't tell, {why}"),
         }
     }
@@ -124,7 +127,7 @@ impl Tally {
     pub(crate) fn verdict(&self, cargo_ok: bool) -> Verdict {
         match (self.started, self.result) {
             (None, _) => Verdict::Unknown("the test didn't build or its target doesn't exist"),
-            (Some(0), _) => Verdict::Unknown("no test has that exact name"),
+            (Some(0), _) => Verdict::NoTest,
             (Some(_), Some((0, 0))) => Verdict::Unknown("the test is ignored"),
             (Some(_), Some((_, 0))) if cargo_ok => Verdict::Passed,
             // A failure, or the process died before it could report one.
@@ -175,7 +178,8 @@ mod tests {
     #[test]
     fn nothing_ran_is_never_a_pass() {
         let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out";
-        assert!(matches!(verdict(none, true), Verdict::Unknown(_)));
+        assert_eq!(verdict(none, true), Verdict::NoTest);
+        assert_eq!(Verdict::NoTest.code(), 125);
         let ignored = "running 1 test\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 36 filtered out";
         assert!(matches!(verdict(ignored, true), Verdict::Unknown(_)));
         assert!(matches!(verdict("", false), Verdict::Unknown(_)), "a build error");

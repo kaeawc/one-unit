@@ -3,6 +3,7 @@
 mod affected;
 mod depinfo;
 mod deps;
+mod range;
 mod repo;
 mod unit;
 
@@ -14,10 +15,12 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::Instant;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, Subcommand};
 
 use affected::Krate;
 use depinfo::Artifact;
+use range::Range;
 use unit::{Tally, Unit, Verdict};
 
 #[derive(Parser)]
@@ -26,7 +29,8 @@ use unit::{Tally, Unit, Verdict};
     version,
     about,
     after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test or crate, it \
-                  didn't build, or `affected` has nothing to vouch for). `git bisect run` skips a commit on 125."
+                  didn't build, `affected` has nothing to vouch for, or `--range` has no answer). \
+                  `git bisect run` skips a commit on 125."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -41,6 +45,10 @@ enum Cmd {
         unit: Unit,
         /// The test's full path, such as `stats::tests::parses_durations`.
         name: String,
+        /// Find the commit that broke it: run it at `good`, then at each first-parent commit up to `bad` (`HEAD` if left
+        /// out), in a worktree of its own, until one fails.
+        #[arg(long, value_name = "GOOD..BAD")]
+        range: Option<Range>,
         /// More arguments for cargo, such as `--features postgres`.
         #[arg(last = true)]
         cargo: Vec<OsString>,
@@ -83,21 +91,32 @@ fn main() -> ExitCode {
     let start = Instant::now();
     match run(Cli::parse().command) {
         Ok((verdict, what)) => {
-            eprintln!("one-unit: {verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64());
+            say(&format!("{verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64()));
             ExitCode::from(verdict.code())
         }
         Err(e) => {
-            eprintln!("one-unit: {e:#}");
+            say(&format!("{e:#}"));
             ExitCode::from(Verdict::Unknown("").code())
         }
     }
 }
 
+/// Nobody reading it doesn't change the answer, so this doesn't panic as `eprintln!` does.
+pub(crate) fn say(line: &str) {
+    drop(writeln!(std::io::stderr(), "one-unit: {line}"));
+}
+
 fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
     match command {
-        Cmd::Test { unit, name, cargo } => {
+        Cmd::Test { unit, name, range, cargo } => {
             let what = format!("{unit} {name}");
-            Ok((test(&unit, &name, &cargo)?, what))
+            match range {
+                Some(range) => {
+                    refuse_paths(&cargo);
+                    walk(&what, || test_command(&unit, &name, &cargo), &range)
+                }
+                None => Ok((test(test_command(&unit, &name, &cargo))?, what)),
+            }
         }
         Cmd::Clippy { package, cargo: extra } => {
             let mut cmd = cargo();
@@ -123,17 +142,16 @@ pub(crate) fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
+fn test_command(unit: &Unit, name: &str, extra: &[OsString]) -> Command {
+    let mut cmd = cargo();
+    cmd.arg("test").args(unit.cargo_args()).args(extra).args(["--", "--exact", name]);
+    cmd
+}
+
 /// Runs the test and passes its output through, reading the harness's own count: a name that
 /// matches nothing exits 0 in cargo, and must not pass here.
-fn test(unit: &Unit, name: &str, extra: &[OsString]) -> anyhow::Result<Verdict> {
-    let mut child = cargo()
-        .arg("test")
-        .args(unit.cargo_args())
-        .args(extra)
-        .args(["--", "--exact", name])
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start cargo")?;
+fn test(mut cmd: Command) -> anyhow::Result<Verdict> {
+    let mut child = cmd.stdout(Stdio::piped()).spawn().context("start cargo")?;
     let mut tally = Tally::default();
     let mut out = std::io::stdout().lock();
     for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
@@ -143,6 +161,58 @@ fn test(unit: &Unit, name: &str, extra: &[OsString]) -> anyhow::Result<Verdict> 
         out.write_all(b"\n")?;
     }
     Ok(tally.verdict(child.wait()?.success()))
+}
+
+/// Bad usage with `--range`: these would have every commit test the same tree, or build into the same folder as it.
+fn refuse_paths(extra: &[OsString]) {
+    let flags = ["--manifest-path", "--target-dir"];
+    let given = |flag: &&str| extra.iter().any(|arg| arg.to_string_lossy().split('=').next() == Some(flag));
+    if let Some(flag) = flags.iter().find(|flag| given(flag)) {
+        let why = format!("{flag} can't go with --range, which has its own directories: start one-unit in the directory you want instead");
+        Cli::command().error(ErrorKind::ArgumentConflict, why).exit();
+    }
+}
+
+/// Runs the test at each commit of the range, oldest first, up to the first that fails. Only that one's output is shown.
+fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Result<(Verdict, String)> {
+    let commits = repo::commits(range)?;
+    let prefix = repo::prefix()?;
+    // Not the checkout's own: an old commit's binary would replace the current one.
+    let tree = repo::Worktree::new(&repo::target_dir()?.join("one-unit-range"))?;
+    let mut seen = Vec::new();
+    for commit in commits {
+        let start = Instant::now();
+        tree.check_out(&commit.sha)?;
+        let dir = tree.dir.join(&prefix);
+        let verdict = if dir.is_dir() {
+            let mut cmd = command();
+            for var in repo::GIT_ENV {
+                cmd.env_remove(var);
+            }
+            // Both: a `build.build-dir` in the user's configuration would take part of it elsewhere.
+            cmd.env("CARGO_TARGET_DIR", &tree.build).env("CARGO_BUILD_BUILD_DIR", &tree.build);
+            let out = cmd.current_dir(dir).output().context("start cargo")?;
+            let mut tally = Tally::default();
+            out.stdout.split(|b| *b == b'\n').for_each(|line| tally.read(&String::from_utf8_lossy(line)));
+            let verdict = tally.verdict(out.status.success());
+            if verdict == Verdict::Failed {
+                // Nobody reading it doesn't change the answer.
+                drop(std::io::stderr().write_all(&out.stderr));
+                let mut stdout = std::io::stdout().lock();
+                drop(stdout.write_all(&out.stdout).and_then(|()| stdout.flush()));
+            }
+            verdict
+        } else {
+            Verdict::Unknown("it doesn't have this directory")
+        };
+        say(&format!("{} {verdict} ({:.2} s) {}", commit.short, start.elapsed().as_secs_f64(), commit.subject));
+        let failed = verdict == Verdict::Failed;
+        seen.push((commit.short, verdict));
+        if failed {
+            break;
+        }
+    }
+    range::summary(what, &seen)
 }
 
 /// Runs a check that fails by exit code. Only a failure costs the second question: is there such a
