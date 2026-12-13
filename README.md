@@ -32,6 +32,8 @@ Each [release](https://github.com/kaeawc/one-unit/releases) has `one-unit-<targe
 one-unit test rb-core stats::tests::parses_durations    # a unit test
 one-unit test rb::e2e serves_http                       # a test in tests/e2e.rs
 one-unit test rb::bin/rb cmd::env::tests::renders       # a unit test in a binary
+one-unit test rb-core stats::tests::a retry::tests::b   # several, in one process
+cargo nextest list -T oneline | one-unit test -         # a list, one `unit name` a line
 one-unit test rb::e2e serves_http --range v1.2..main    # the commit that broke it
 one-unit clippy rb-core                                 # every target, warnings fail
 one-unit doc rb-core                                    # broken links fail
@@ -42,6 +44,47 @@ one-unit affected origin/main --all-features            # the same, with the cod
 ```
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
+
+After a second `--` come flags for the test harness: `one-unit test rb::e2e serves_http -- -- --nocapture`. Anything there
+that is neither a flag nor a flag's value is bad usage: the harness would run it as one more test, and it could stand in
+for a named one that is missing. Cargo refuses such a name before the second `--`, and that is 125. The names are always
+matched exactly, with or without `--exact`.
+
+## Several tests
+
+Several tests of one unit (a crate's library, a test target or a binary) run in one process, each once. `-` reads the
+tests from stdin, and each unit in the list gets one process. It passes only if every test that was named ran and passed.
+
+```console
+$ one-unit test base tests::pid_a tests::trips_a tests::trips_b
+...
+one-unit: base tests::trips_b: only fails together with others
+one-unit: FAILED: base, 3 tests (0.16 s)
+```
+
+Tests in one process share its memory, environment and working directory. So after a failure, each test that isn't known
+to have passed runs again alone, and gets a line: it fails alone too, or it only fails together with others. If the process
+died, the tests that had no result yet and pass alone are counted in one line. It is a failure either way. A name that
+matches no test, an ignored test and one that a flag such as `--skip` left out are named, and are 125.
+
+Several tests get no stdin, and their stderr is a pipe, the first time and again alone. One test alone gets yours.
+
+With several units, each unit's output is printed whole when it ends, and a failure doesn't stop the others. At the end each
+unit gets a line, and the last line is the answer for all: 1 if one failed, else 125 if one can't tell, else 0. As many
+units run at once as there are cores, and on Linux at most one for each 512 MB of free memory. macOS doesn't say how much
+is free in a file, so there it is cores only. `--jobs <n>` sets another number.
+
+On kaeawc/rust-build at b48230e, an Apple M3 Max busy with other builds (load 31 to 43), 13 December 2026, everything built
+before, medians of 7 rounds:
+
+| | Time |
+| --- | --- |
+| Eight tests of rb-core, eight times `one-unit test rb-core <name>` | 0.59 s |
+| The same in one, `one-unit test rb-core <name>...` | 0.08 s |
+| All 188 tests in 14 units, `cargo nextest run` | 3.8 s |
+| The same from a file, `one-unit test - < list` | 3.5 s |
+
+The first run of the whole list took 38 s there, although `cargo nextest list` had just built every test: see Limits.
 
 ## Range
 
@@ -137,8 +180,8 @@ It is a fast check before CI, not a replacement for it.
 | --- | --- |
 | 0 | It ran and passed |
 | 1 | It ran and failed |
-| 2 | Bad usage |
-| 125 | Can't tell: no such test or crate, the test is ignored, or it didn't build |
+| 2 | Bad usage, such as a line on stdin that isn't `unit name`, or a test's name after a second `--` |
+| 125 | Can't tell: no such test or crate, the test is ignored, it didn't build, the test harness left no summary of its own, or stdin names no test or can't be read |
 
 With `--range`, 0 is a pass at the bad commit with no failure before it, and 1 is a commit that fails after the good
 one. 125 is a good commit that already fails, no answer at the bad one and no failure before it, an unknown
@@ -163,8 +206,19 @@ git bisect run one-unit test rb::e2e serves_http
 
 - It runs cargo, so it is as fast as cargo's build cache lets it be.
 - Only tests using Rust's standard harness.
+- Each unit of a list is built with the features it has on its own, as when one test runs alone. A build of the whole workspace
+  can have turned on more, and then the first run builds some crates again. After an edit the units wait for each
+  other's builds.
+- A list has no time limit for a test, and doesn't read nextest's configuration.
+- Nextest reports a process that a test left running. `one-unit` doesn't. With several tests it doesn't wait for it
+  either. One test alone does, if the process holds stdout, and so does `--range`.
+- A test can print what looks like the harness's output, and then it can be 125 although it passed. It takes a lone
+  `running 1 test` or summary line with `--nocapture`, or another test binary that the test starts, that writes to the
+  same stdout and that dies before its summary.
+- After a failure, the tests without a result run again one after another. If a process with many tests died early,
+  that is many runs.
 - `--range` runs every commit in turn, up to the first that fails, on this platform and with the same cargo
-  arguments. It takes no `--manifest-path` or `--target-dir`, which would lead every commit to the same tree: start it in
+  arguments. It takes one test, and no `--manifest-path` or `--target-dir`, which would lead every commit to the same tree: start it in
   the directory you want instead. Submodules aren't checked out, and cargo doesn't see a `.cargo/config.toml` or
   `rust-toolchain.toml` above the repository. It can't tell a commit that doesn't build from one without the test's
   target. It needs `git` on `PATH`.

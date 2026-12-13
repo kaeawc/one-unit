@@ -2,16 +2,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+fn fixture(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+    cmd.args(args)
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture"))
+        .env("CARGO_TARGET_DIR", concat!(env!("CARGO_TARGET_TMPDIR"), "/fixture"));
+    cmd
+}
 
 /// The exit code, and the last line the tool wrote.
 fn one_unit(args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_one-unit"))
-        .args(args)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture"))
-        .env("CARGO_TARGET_DIR", concat!(env!("CARGO_TARGET_TMPDIR"), "/fixture"))
-        .output()
-        .expect("run one-unit");
+    let out = fixture(args).output().expect("run one-unit");
     let stderr = String::from_utf8_lossy(&out.stderr);
     (out.status.code(), stderr.lines().last().unwrap_or_default().to_owned())
 }
@@ -35,6 +38,29 @@ fn test_tells_passed_failed_and_never_ran_apart() {
 }
 
 #[test]
+fn one_test_alone_streams_and_gets_one_line() {
+    for (args, code, says) in [
+        (&["test", "fixture", "tests::passes"][..], 0, "one-unit: passed: fixture tests::passes ("),
+        (&["test", "fixture::other", "fails"], 1, "one-unit: FAILED: fixture::other fails ("),
+        // Without `--exact` this would run `tests::passes`.
+        (
+            &["test", "fixture", "tests::pass", "--", "--", "--nocapture"],
+            125,
+            "one-unit: can't tell, no test has that exact name: fixture tests::pass (",
+        ),
+        (&["test", "fixture", "tests::passes", "--", "--", "--nocapture"], 0, "one-unit: passed: fixture tests::passes ("),
+        (&["test", "fixture", "tests::passes", "--", "--", "--exact"], 0, "one-unit: passed: fixture tests::passes ("),
+    ] {
+        let out = fixture(args).output().expect("run one-unit");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(last(&stderr).starts_with(says), "{args:?}: {stderr}");
+        assert_eq!(stderr.matches("one-unit: ").count(), 1, "{args:?}: {stderr}");
+        assert_eq!(stdout.matches("\nrunning ").count(), 1, "{args:?}: {stdout}");
+    }
+}
+
+#[test]
 fn checks_fail_on_the_crate_and_not_on_its_absence() {
     assert_eq!(one_unit(&["clippy", "fixture"]).0, Some(0));
     assert_eq!(one_unit(&["doc", "fixture"]).0, Some(0));
@@ -49,7 +75,8 @@ fn bad_usage_is_not_a_verdict() {
 }
 
 /// A git workspace of `base`, `app` (uses `base`) and `lone`, under `CARGO_TARGET_TMPDIR`, with one
-/// commit on `main`. Its own git and target dir, so tests neither share nor see the user's config.
+/// commit on `main`. Its own git config, target dir and cargo home, so tests neither see the user's config nor wait for
+/// each other's lock on the package cache. Nothing in them is downloaded.
 struct Ws {
     root: PathBuf,
     /// The git top level.
@@ -122,6 +149,7 @@ impl Ws {
         let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .arg("generate-lockfile")
             .current_dir(self.dir.join(self.sub))
+            .env("CARGO_HOME", self.root.join("cargo-home"))
             .env("CARGO_NET_OFFLINE", "true")
             .status()
             .expect("run cargo");
@@ -162,6 +190,7 @@ impl Ws {
         cmd.args(args)
             .current_dir(self.dir.join(cwd))
             .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_HOME", self.root.join("cargo-home"))
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -1215,4 +1244,377 @@ fn range_shares_no_worktree_and_replaces_only_its_own() {
     let err = range(linked.join("new").to_str().unwrap(), &[("CARGO_TARGET_DIR", target.to_str().unwrap())]);
     assert!(last(&err).contains(ended), "{err}");
     assert_eq!(ws.worktrees().len(), 2);
+}
+
+/// Each test says what it needs of the others in its process. `pid_*` leave a file named after their process.
+const TOGETHER: &str = r#"
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn leave_pid() {
+        std::fs::write(format!("{}.pid", std::process::id()), "").unwrap();
+    }
+    #[test]
+    fn pid_a() {
+        leave_pid();
+    }
+    #[test]
+    fn pid_b() {
+        leave_pid();
+    }
+    #[test]
+    #[should_panic]
+    fn panics() {
+        panic!();
+    }
+    #[test]
+    #[ignore = "on purpose"]
+    fn ignored() {}
+    #[test]
+    fn fails() {
+        panic!("it broke");
+    }
+    #[test]
+    fn aborts() {
+        std::process::abort();
+    }
+
+    static TRIPPED: AtomicBool = AtomicBool::new(false);
+    #[test]
+    fn trips_a() {
+        assert!(!TRIPPED.swap(true, Ordering::SeqCst));
+    }
+    #[test]
+    fn trips_b() {
+        assert!(!TRIPPED.swap(true, Ordering::SeqCst));
+    }
+
+    static DYING: AtomicBool = AtomicBool::new(false);
+    fn die_second() {
+        if DYING.swap(true, Ordering::SeqCst) {
+            std::process::abort();
+        }
+    }
+    #[test]
+    fn dies_a() {
+        die_second();
+    }
+    #[test]
+    fn dies_b() {
+        die_second();
+    }
+
+    // Runs a harness whose summary is the last one.
+    #[test]
+    fn nested_exit() {
+        let mut nested = std::process::Command::new(std::env::current_exe().unwrap());
+        nested.args(["--exact", "tests::pid_a", "tests::pid_b"]).status().unwrap();
+        std::process::exit(0);
+    }
+
+    // No stdin, and a pipe for stderr.
+    #[test]
+    fn plain_io() {
+        use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+        assert_eq!(std::io::read_to_string(std::io::stdin()).unwrap(), "");
+        let stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned().unwrap());
+        assert!(stderr.metadata().unwrap().file_type().is_fifo());
+    }
+
+    // The process it leaves holds stdout and stderr until the file `done` exists, or for a minute.
+    fn leave_process() {
+        let wait = "for i in $(seq 600); do test -e done && exit; sleep 0.1; done; touch late";
+        std::process::Command::new("sh").args(["-c", wait]).spawn().unwrap();
+    }
+    #[test]
+    fn leaks() {
+        leave_process();
+    }
+    #[test]
+    fn leaks_and_fails() {
+        leave_process();
+        panic!("on purpose");
+    }
+}
+"#;
+
+impl Ws {
+    fn with_together(name: &str) -> Self {
+        let ws = Self::new(name);
+        ws.write("base/src/lib.rs", TOGETHER);
+        ws
+    }
+
+    /// `one-unit test` with this on stdin: the exit code, stderr and stdout.
+    fn list(&self, args: &[&str], stdin: &[u8]) -> (Option<i32>, String, String) {
+        let file = self.root.join("stdin");
+        fs::write(&file, stdin).unwrap();
+        let mut cmd = self.command(".", &[&["test"], args].concat(), &[]);
+        let out = cmd.stdin(Stdio::from(fs::File::open(file).unwrap())).output().expect("run one-unit");
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stderr), text(&out.stdout))
+    }
+}
+
+/// What the tool itself said, without the times.
+fn said(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("one-unit: "))
+        .map(|l| if l.ends_with(" s)") { l.rsplit_once(" (").unwrap().0 } else { l })
+        .collect()
+}
+
+#[test]
+fn several_tests_share_a_process_and_each_has_to_pass() {
+    let ws = Ws::with_together("list-names");
+    let test = |names: &str| {
+        let names: Vec<_> = names.split(' ').map(|name| format!("tests::{name}")).collect();
+        let args: Vec<_> = ["base"].into_iter().chain(names.iter().map(String::as_str)).collect();
+        let (code, err, _) = ws.list(&args, b"");
+        (code, err)
+    };
+
+    let (code, err) = test("pid_a pid_b pid_a panics");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(said(&err), ["passed: base, 3 tests"], "{err}");
+    let files = fs::read_dir(ws.dir.join("base")).unwrap().map(|entry| entry.unwrap().path());
+    assert_eq!(files.filter(|path| path.extension().is_some_and(|e| e == "pid")).count(), 1, "they ran in more than one process");
+
+    let missing = "base tests::nope: can't tell, no test has that exact name";
+    let (code, err) = test("pid_a nope pid_b");
+    assert_eq!(code, Some(125), "{err}");
+    assert_eq!(said(&err), [missing, "can't tell, not every test ran: base, 3 tests"], "{err}");
+
+    let (code, err) = test("pid_a ignored nope");
+    assert_eq!(code, Some(125), "{err}");
+    let ignored = "base tests::ignored: can't tell, the test is ignored";
+    assert_eq!(said(&err), [ignored, missing, "can't tell, not every test ran: base, 3 tests"], "{err}");
+}
+
+#[test]
+fn a_failure_with_others_is_tried_again_alone() {
+    let ws = Ws::with_together("list-alone");
+    let test = |names: &[&str]| {
+        let (code, err, _) = ws.list(&[&["base"], names].concat(), b"");
+        assert_eq!(code, Some(1), "{err}");
+        err
+    };
+
+    // A name that matches nothing is told after a failure too.
+    let err = test(&["tests::pid_a", "tests::panics", "tests::fails", "tests::nope"]);
+    let missing = "base tests::nope: can't tell, no test has that exact name";
+    assert_eq!(said(&err), ["base tests::fails: fails alone too", missing, "FAILED: base, 4 tests"], "{err}");
+
+    // Whichever runs second.
+    let err = test(&["tests::trips_a", "tests::trips_b"]);
+    let [note, end] = said(&err)[..] else { panic!("{err}") };
+    assert!(note.starts_with("base tests::trips_") && note.ends_with(": only fails together with others"), "{err}");
+    assert_eq!(end, "FAILED: base, 2 tests");
+
+    // It leaves no summary, and perhaps no line for the other one.
+    let err = test(&["tests::aborts", "tests::pid_a"]);
+    assert_eq!(said(&err)[0], "base tests::aborts: fails alone too", "{err}");
+
+    let err = test(&["tests::dies_a", "tests::dies_b"]);
+    let [note, end] = said(&err)[..] else { panic!("{err}") };
+    assert!(note.starts_with("base: the process died; ") && note.ends_with(" of 2 tests had no result there and pass alone"), "{err}");
+    assert_eq!(end, "FAILED: base, 2 tests");
+
+    // A cargo that is gone after the first run: not being able to look again doesn't undo the failure.
+    let fake = ws.root.join("cargo");
+    fs::write(&fake, "#!/bin/sh\nrm \"$0\"\nexec \"$REAL_CARGO\" \"$@\"\n").unwrap();
+    fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let env = [("CARGO", fake.to_str().unwrap()), ("REAL_CARGO", &real)];
+    let (code, err) = ws.one_unit(".", &["test", "base", "tests::trips_a", "tests::trips_b"], &env);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(said(&err)[0].starts_with("base: can't run its tests again: "), "{err}");
+}
+
+#[test]
+fn a_flag_for_the_harness_never_stands_in_for_a_test() {
+    let ws = Ws::with_together("list-flags");
+    let (a, b, nope) = ("tests::pid_a", "tests::pid_b", "tests::nope");
+    let refused = "after the second `--` is neither a flag nor a flag's value";
+    let left_out = "base tests::pid_a: can't tell, a flag after the second `--` left it out";
+    let unnamed = "base: 1 of 2 tests failed there and pass alone; the output doesn't name them";
+    for (args, code, says) in [
+        // Each would run as many tests as were named.
+        (&[a, nope, "--", "--", b][..], 2, refused),
+        (&[nope, "--", "--", "--nocapture", a], 2, refused),
+        (&[a, nope, "--", b], 125, "unexpected argument"),
+        (&[nope, "--", a], 125, "unexpected argument"),
+        (&[a, b, "--", "--", "--exact", "--skip", nope, "--test-threads=1"], 0, "passed: base, 2 tests"),
+        (&[a, b, "--", "--", "--skip", a], 125, left_out),
+        (&[a, "tests::ignored", "--", "--", "--ignored"], 125, left_out),
+        // This one leaves no line that names a test.
+        (&["tests::trips_a", "tests::trips_b", "--", "--", "-q"], 1, unnamed),
+    ] {
+        let (got, err, _) = ws.list(&[&["base"], args].concat(), b"");
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_summary_that_a_test_caused_is_not_the_answer() {
+    let ws = Ws::with_together("list-nested");
+    for names in [&["tests::nested_exit"][..], &["tests::nested_exit", "tests::panics"]] {
+        let args = [&["base"], names, &["--", "--", "--test-threads=1"]].concat();
+        let (code, err, _) = ws.list(&args, b"");
+        assert_eq!(code, Some(125), "{err}");
+        assert!(last(&err).contains("the last summary isn't the test harness's own"), "{err}");
+    }
+    // This one only prints a line like the harness's first.
+    let (code, line) = one_unit(&["test", "fixture::other", "counts_for_itself", "--", "--", "--show-output"]);
+    assert_eq!(code, Some(0), "{line}");
+}
+
+/// What "only fails together with others" says has to be the only difference.
+#[test]
+fn several_tests_run_as_each_would_again_alone() {
+    let ws = Ws::with_together("list-io");
+    let input = ws.root.join("input");
+    fs::write(&input, "something\n").unwrap();
+    let mut cmd = ws.command(".", &["test", "base", "tests::plain_io", "tests::pid_a"], &[]);
+    let stderr = ws.root.join("stderr");
+    cmd.stdin(fs::File::open(input).unwrap()).stderr(fs::File::create(&stderr).unwrap());
+    let code = cmd.output().expect("run one-unit").status.code();
+    let err = fs::read_to_string(stderr).unwrap();
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(said(&err), ["passed: base, 2 tests"], "{err}");
+    assert!(err.contains("Compiling"), "cargo's own output is passed through: {err}");
+}
+
+#[test]
+fn a_list_does_not_wait_for_a_process_that_a_test_left() {
+    let ws = Ws::with_together("list-leak");
+    ws.write("lone/src/lib.rs", "#[test]\nfn works() {}\n");
+    // One test alone is not in it: that one waits, as `cargo test ... | cat` does.
+    for (args, stdin, code) in [
+        (&["base", "tests::leaks", "tests::pid_a"][..], &b""[..], 0),
+        (&["base", "tests::leaks", "tests::leaks_and_fails"], b"", 1),
+        (&["-"], b"base tests::leaks\nbase tests::pid_a\nlone works\n", 0),
+        (&["-"], b"base tests::leaks_and_fails\nbase tests::pid_a\nlone works\n", 1),
+    ] {
+        let (got, err, out) = ws.list(args, stdin);
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+        // All of the harness's output is there, to its last line.
+        assert!(out.contains("\ntest result: ") && out.ends_with("s\n\n"), "{args:?}: {out}");
+        assert!(!out.contains("one-unit-") && !err.contains("one-unit-"), "{args:?}: {out}{err}");
+    }
+    assert!(!ws.dir.join("base/late").exists(), "it waited");
+    fs::write(ws.dir.join("base/done"), "").unwrap();
+}
+
+#[test]
+fn nobody_reading_the_output_does_not_change_the_answer() {
+    let ws = Ws::with_together("list-unread");
+    for (names, code) in
+        [(&["tests::pid_a"][..], 0), (&["tests::fails"], 1), (&["tests::pid_a", "tests::pid_b"], 0), (&["tests::pid_a", "tests::fails"], 1)]
+    {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = ws.command(".", &[&["test", "base"], names].concat(), &[]);
+        let out = cmd.stdout(writer).stderr(Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{names:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn every_unit_of_a_list_runs_and_the_worst_one_is_the_answer() {
+    let ws = Ws::with_together("list-units");
+    ws.write("lone/src/lib.rs", "#[test]\nfn works() {\n    println!(\"lone ran\");\n}\n");
+    let list = |list: &str| ws.list(&["-", "--jobs", "1", "--", "--", "--nocapture"], list.as_bytes());
+
+    // `base` runs first.
+    let (code, err, out) = list("lone works\n\nbase tests::fails\n  base   tests::fails\r\n");
+    assert_eq!(code, Some(1), "{err}");
+    let failed = "FAILED: base tests::fails";
+    assert_eq!(said(&err), [failed, "passed: lone works", "FAILED: 2 tests in 2 units; units that failed: 1"], "{err}");
+    assert!(out.contains("lone ran"), "{out}");
+
+    let (code, err, _) = list("base tests::nope\nlone works\n");
+    assert_eq!(code, Some(125), "{err}");
+    let unknown = "can't tell, no test has that exact name: base tests::nope";
+    let total = "can't tell, not every test ran: 2 tests in 2 units; units that can't tell: 1";
+    assert_eq!(said(&err), [unknown, "passed: lone works", total], "{err}");
+
+    let (code, err, _) = list("base tests::fails\nlone nope\n");
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(said(&err)[2], "FAILED: 2 tests in 2 units; units that failed: 1, that can't tell: 1", "{err}");
+
+    let (code, err, _) = list("base tests::pid_a\nno-such-crate works\n");
+    assert_eq!(code, Some(125), "{err}");
+
+    // One unit and one test: as when they are named.
+    let (code, err, _) = list("lone works\nlone works\n");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(said(&err), ["passed: lone works"], "{err}");
+}
+
+#[test]
+fn a_list_has_to_name_tests() {
+    let ws = Ws::new("list-input");
+    let (one, range) = (b"base adds\n", "HEAD~1..HEAD");
+    for (args, stdin, code, says) in [
+        (&["-"][..], &b"base adds\nlone\n"[..], 2, "line 2, `lone`"),
+        (&["-"], b"base adds twice\n", 2, "line 1, `base adds twice`"),
+        (&["-"], b"base --ignored\n", 2, "line 1, `base --ignored`"),
+        (&["-"], b"", 125, "stdin names no test"),
+        (&["-"], b"\n \n", 125, "stdin names no test"),
+        (&["-"], b"base \xff\n", 125, "can't read the tests from stdin"),
+        (&["-", "adds"], one, 2, "it takes no name"),
+        (&["-", "--range", range], one, 2, "no --range"),
+        (&["base", "adds", "more", "--range", range], b"", 2, "--range takes one test"),
+        (&["base"], b"", 2, "name at least one test"),
+        (&["base", "adds", "--jobs", "0"], b"", 2, "--jobs"),
+        (&["base", "adds", "--jobs", "1", "--range", range], b"", 2, "cannot be used with"),
+    ] {
+        let (got, err, _) = ws.list(args, stdin);
+        assert_eq!(got, Some(code), "{args:?}: {err}");
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(!err.contains("Compiling"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn units_run_at_the_same_time_up_to_the_number_of_jobs() {
+    let ws = Ws::new("list-jobs");
+    // `meets` waits for the other unit's; `apart` fails when the other unit's is running.
+    let lib = |me: &str, other: &str| {
+        format!(
+            r#"
+use std::time::{{Duration, Instant}};
+#[test]
+fn meets() {{
+    std::fs::write("../{me}.met", "").unwrap();
+    let start = Instant::now();
+    while !std::path::Path::new("../{other}.met").exists() {{
+        assert!(start.elapsed() < Duration::from_secs(15), "alone");
+        std::thread::sleep(Duration::from_millis(5));
+    }}
+}}
+#[test]
+fn apart() {{
+    std::fs::create_dir("../busy").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_dir("../busy").unwrap();
+}}
+"#
+        )
+    };
+    ws.write("base/src/lib.rs", &lib("base", "lone"));
+    ws.write("lone/src/lib.rs", &lib("lone", "base"));
+
+    let (code, err, out) = ws.list(&["-", "--jobs", "2"], b"base meets\nlone meets\n");
+    assert_eq!(code, Some(0), "{err}{out}");
+    // Both were running, and neither's output is inside the other's.
+    let lines: Vec<_> = out.lines().filter_map(|l| l.split_once(' ')).map(|(first, _)| first).collect();
+    assert_eq!(lines, ["running", "test", "test", "running", "test", "test"], "{out}");
+
+    let (code, err, out) = ws.list(&["-", "--jobs", "1"], b"base apart\nlone apart\n");
+    assert_eq!(code, Some(0), "{err}{out}");
 }
