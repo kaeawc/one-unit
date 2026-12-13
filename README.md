@@ -125,15 +125,10 @@ staged, unstaged and untracked (not ignored) files, and a rename counts as both 
 the package whose directory is the deepest one containing it; a path git reports as a whole directory (a
 submodule, an embedded repository) touches every package below it. A change to `Cargo.lock` or to the root
 manifest's `[workspace.dependencies]` also changes the members that use what is different in it (see below), so
-their tests run too. Then:
+their tests run too. Then, stopping at the first step that fails:
 
-1. `cargo test --no-run -p <changed>...` builds the tests.
-2. At the same time, because cargo locks the build directory only while it builds, not while tests run:
-   `cargo test --no-fail-fast -p <changed>...` and
-   `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
-
-Clippy is named first when both fail. If the tests don't build, clippy runs alone first and then the tests, and the
-first step that fails ends it.
+1. `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
+2. `cargo test --no-fail-fast -p <changed>...`
 
 `--all-features` turns on every feature of every crate, in the graph and in both steps. Without it, code behind a
 feature that is off is not compiled. A changed file that such a `mod` leaves out is named (see below), but a change

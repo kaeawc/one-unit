@@ -311,36 +311,15 @@ fn affected_fails_on_the_step_that_failed() {
     assert_eq!(code, Some(1), "a changed crate that doesn't build: {err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 
-    // Its own tests pass; what uses it doesn't build.
-    ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}"));
+    // Both fail: clippy is named, as it runs first.
+    ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}\n\n#[test]\nfn breaks() {\n    panic!()\n}"));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
-}
 
-#[test]
-fn affected_runs_the_tests_while_clippy_lints() {
-    let ws = Ws::new("overlap");
-    let dir = ws.root.join("overlap");
-    fs::create_dir_all(&dir).unwrap();
-    // A dependent's build script, which only clippy runs here, waits for the changed crate's test to start.
-    let build = "#![allow(clippy::disallowed_methods)]\n\nfn main() {\n    let started = std::path::PathBuf::from(std::env::var(\"OVERLAP_DIR\").unwrap()).join(\"test-started\");\n    \
-                 let begun = std::time::Instant::now();\n    while !started.exists() {\n        \
-                 assert!(begun.elapsed().as_secs() < 60, \"clippy finished before the tests started\");\n        \
-                 std::thread::sleep(std::time::Duration::from_millis(20));\n    }\n}\n";
-    ws.write("app/build.rs", build);
-    ws.commit("a build script");
-    let test = "\n#[test]\nfn starts() {\n    let dir = std::env::var(\"OVERLAP_DIR\").unwrap();\n    \
-                std::fs::write(std::path::Path::new(&dir).join(\"test-started\"), \"\").unwrap();\n}\n";
-    ws.write("base/src/lib.rs", &format!("pub fn answer() -> u32 {{\n    43\n}}\n{test}"));
-    let env = [("OVERLAP_DIR", dir.to_str().unwrap())];
-    let (code, err) = ws.affected_with(".", &["main"], &env);
-    assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
-
-    // The tests of a crate that doesn't build can't run, and clippy says why.
-    ws.write("base/src/lib.rs", "pub fn answer( {");
-    let (code, err) = ws.affected_with(".", &["main"], &env);
+    // Its own tests pass; what uses it doesn't build.
+    ws.write("base/src/lib.rs", &lib("pub fn answered() -> u32 {\n    42\n}"));
+    let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app ("), "{err}");
 }
@@ -1167,24 +1146,18 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
         let (code, err) = ws.affected_with(".", &["main"], &env);
         assert_eq!(code, Some(0), "{err}");
         assert_eq!(fs::read_dir(&temp).unwrap().count(), 0, "{err}");
-        let calls = fs::read_to_string(&calls).unwrap();
-        // The tests build, then run as clippy does: which of the two cargo is asked for first is up to the scheduler.
-        let mut lines: Vec<_> = calls.lines().collect();
-        if let Some(together) = lines.get_mut(2..4) {
-            together.sort_unstable();
-        }
-        lines.join("\n") + "\n"
+        fs::read_to_string(&calls).unwrap()
     };
     ws.write("third/src/lib.rs", "// x\n");
-    assert_eq!(run(), "metadata\ntest\nclippy\ntest\n");
+    assert_eq!(run(), "metadata\nclippy\ntest\n");
     // With a manifest that changes no feature there is nobody to check after that.
     ws.write("third/Cargo.toml", &package("third", "[package.metadata.x]\ny = 1\n"));
-    assert_eq!(run(), "metadata\ntest\nclippy\ntest\ntree\ntree\n");
+    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\n");
     ws.reset();
 
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     fs::remove_file(ws.dir.join("app/README.md")).unwrap();
-    assert_eq!(run(), "metadata\ntest\nclippy\ntest\ntree\ntree\ntree\nclippy\ntree\ntest\n");
+    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\ntree\nclippy\ntree\ntest\n");
 
     // Where `A` and `a` are the same file, the copy has a link to the one when the other is put back.
     ws.reset();
