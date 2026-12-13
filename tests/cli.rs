@@ -488,6 +488,42 @@ fn affected_narrows_the_lock_file_to_the_crates_that_use_what_changed() {
 }
 
 #[test]
+fn affected_compiles_code_behind_a_feature_only_when_told_to() {
+    let ws = Ws::new("features");
+    ws.dep("1.0.0");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n\
+         dep = { path = \"../../dep\", optional = true }\n",
+    );
+    let gated = "#[cfg(feature = \"dep\")]\n#[test]\nfn old_enough() {\n    assert!(dep::VERSION < \"2\");\n}\n";
+    ws.write("lone/src/lib.rs", gated);
+    ws.lock();
+    ws.commit("optional");
+
+    ws.write("lone/src/lib.rs", "#[cfg(feature = \"dep\")]\ncompile_error!(\"broken\");\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main --all-features: clippy lone ("), "{err}");
+
+    // What only that code uses is in the graph then, and its tests run.
+    ws.reset();
+    ws.dep("1.0.1");
+    ws.lock();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main --all-features: clippy and test lone ("), "{err}");
+    ws.dep("2.0.0");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main --all-features: test lone ("), "{err}");
+}
+
+#[test]
 fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependency() {
     let ws = Ws::new("workspace-deps");
     let root = |deps: &str, rest: &str| {
