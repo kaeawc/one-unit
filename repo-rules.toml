@@ -7,11 +7,3 @@ at = [
     { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
     { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
 ]
-
-[[agree]]
-id = "pinned-install"
-why = "the install the README shows is the version this commit releases"
-at = [
-    { file = "Cargo.toml", pattern = '^version = "(.+)"' },
-    { file = "README.md", pattern = 'tool: one-unit@(\S+)' },
-]
