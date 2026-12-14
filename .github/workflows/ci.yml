@@ -2,14 +2,13 @@ name: CI
 
 # Pushes to main share one group that never cancels: while a run goes, the newest push waits and
 # replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
-# own superseded runs. release.yml calls this workflow too, in a group of its own. To find which
-# commit broke one test, run it alone at a commit:
+# own superseded runs. The Release workflow picks the commit it tags by this workflow's push runs on
+# main. To find which commit broke one test, run it alone at a commit:
 #   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
   workflow_dispatch:
     inputs:
       job:
@@ -36,8 +35,47 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # The Release workflow's bump pull request (branch release-bump) only moves versions after a release, and
+  # holds the release lock until it merges: when its diff is only that (`release-plan scope`), the build
+  # is skipped, so a red main can't hold the lock. Anything else in it is a full run.
+  scope:
+    if: github.event_name == 'pull_request' && github.head_ref == 'release-bump' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only: ${{ steps.scope.outputs.only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the pull request merged into main, and that main
+          fetch-tags: true # the released tag's binary.json
+      # main's pinned release-plan (its ci/tools.txt, ci/tools.sha256 and scripts/pinned-binary.sh), never the
+      # pull request's: the diff it judges can't change the judge. A main without one that has `scope` yet is a
+      # full run. A tool with an action (binary.json and scripts/pin-binary.sh on main) may change binary.json
+      # only to the released tag's copy, the highest vX.Y.Z; any other tool not at all.
+      - id: scope
+        run: |
+          set -euo pipefail
+          full() { echo "$*: a full run"; echo "only=false" >>"$GITHUB_OUTPUT"; exit 0; }
+          main="$RUNNER_TEMP/main"
+          mkdir -p "$main/ci" "$main/scripts"
+          for f in ci/tools.txt ci/tools.sha256 scripts/pinned-binary.sh; do
+            git show "HEAD^1:$f" >"$main/$f" 2>/dev/null || full "main has no $f yet"
+          done
+          grep -q '^release-plan ' "$main/ci/tools.txt" || full "main pins no release-plan yet"
+          plan=$(PINNED_DIR="$RUNNER_TEMP/tools" bash "$main/scripts/pinned-binary.sh" tinkworks/release-plan)
+          "$plan" scope --help >/dev/null 2>&1 || full "main's release-plan has no scope yet (0.4.0 has)"
+          args=(scope --base HEAD^1 --head HEAD)
+          if git cat-file -e HEAD^1:binary.json 2>/dev/null && git cat-file -e HEAD^1:scripts/pin-binary.sh 2>/dev/null; then
+            released=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+            if [[ -n "$released" ]]; then args+=(--binary-json "$released:binary.json"); fi
+          fi
+          "$plan" "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+
   rust:
-    if: inputs.job != 'policy'
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -67,7 +105,8 @@ jobs:
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
   policy:
-    if: inputs.job != 'rust'
+    needs: scope
+    if: ${{ !cancelled() && inputs.job != 'rust' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -115,7 +154,7 @@ jobs:
   # The one check to require. On main it also lists the merges this run covers.
   ci:
     if: always()
-    needs: [rust, policy]
+    needs: [scope, rust, policy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -129,8 +168,7 @@ jobs:
       - run: scripts/ci-result.sh
         env:
           NEEDS: ${{ toJSON(needs) }}
-          # A release's own run has no range of merges to report.
-          EVENT: ${{ github.workflow == 'CI' && github.event_name || 'release' }}
+          EVENT: ${{ github.event_name }}
           WORKFLOW: ci.yml
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.ref || github.sha }}
