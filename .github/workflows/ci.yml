@@ -113,7 +113,7 @@ jobs:
       # Nothing here compiles, so the runner's own Rust does: installing the pinned one takes 7 s.
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: tinkworks/ci-setup@2cf63fefe32874a7b1c99499f3962d1779cee784 # v0.3.4
+      - uses: tinkworks/ci-setup@96630f5243da7eb4bdb554306fd09ac221162113 # v0.3.5
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 0 # lock-rules compares with the parent; release-plan needs every tag when the version changed
