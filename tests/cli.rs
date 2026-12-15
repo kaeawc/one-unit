@@ -1619,7 +1619,84 @@ fn affected_runs_the_tests_a_filterset_matches_under_nextest() {
     assert!(last(&err).ends_with("can't tell, the filterset matches no test"), "{err}");
     // Neither an empty one, nor one that isn't a filterset, is a pass.
     assert_eq!(ws.affected(&["main", "--filterset", ""]).0, Some(2));
-    assert_eq!(ws.affected(&["main", "--filterset", "test("]).0, Some(1));
+    // One that nextest rejects (exit 94) says nothing of this commit: a syntax error, or a binary that it doesn't have yet.
+    for expr in ["test(", "binary(nonesuch) | test(adds)"] {
+        let (code, err) = ws.affected(&["main", "--filterset", expr]);
+        assert_eq!(code, Some(125), "{expr}: {err}");
+        assert!(last(&err).ends_with("can't tell, nextest rejects the filterset"), "{expr}: {err}");
+    }
+}
+
+#[test]
+fn affected_cant_tell_when_the_changed_crate_alone_has_no_test_the_filterset_matches() {
+    let ws = Ws::new("filterset-no-tests");
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["main", "--filterset", "test(adds)"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).ends_with("can't tell, the filterset matches no test"), "{err}");
+    // Not so beside a crate that has one: the flag counts the whole run.
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {}\n");
+    let (code, err) = ws.affected(&["main", "--filterset", "test(adds)"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).contains("clippy and test base, lone"), "{err}");
+}
+
+/// A cargo that records every `test` and `nextest` call, one line each, in `calls`.
+fn recording_cargo(ws: &Ws) -> (String, PathBuf, String) {
+    let (fake, calls) = (ws.root.join("cargo"), ws.root.join("calls"));
+    fs::write(&fake, "#!/bin/sh\ncase \"$1\" in test|nextest) echo \"$*\" >> \"$CALLS\";; esac\nexec \"$REAL_CARGO\" \"$@\"\n").unwrap();
+    fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    (fake.to_str().unwrap().to_owned(), calls, real)
+}
+
+#[test]
+fn affected_quotes_the_filterset_in_the_answer_for_a_shell() {
+    let ws = Ws::new("filterset-quote");
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {}\n");
+    let (code, err) = ws.affected(&["main", "--filterset", "test(/it's|adds/)"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with(r"one-unit: passed: affected main --filterset 'test(/it'\''s|adds/)': clippy and test base"), "{err}");
+}
+
+#[test]
+fn affected_runs_the_filterset_again_for_changed_features_and_after_the_no_run_build() {
+    // The tests of `app` and `lone` go by features that `base` loses.
+    let mut ws = Ws::with_shared("filterset-features");
+    ws.untouched = false;
+    let (fake, calls, real) = recording_cargo(&ws);
+    let run = |ws: &Ws, args: &[&str]| {
+        fs::write(&calls, "").unwrap();
+        let env = [("CARGO", fake.as_str()), ("REAL_CARGO", &real), ("CALLS", calls.to_str().unwrap())];
+        let (code, err) = ws.affected_with(".", args, &env);
+        (code, err, fs::read_to_string(&calls).unwrap())
+    };
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    let (code, err, calls) = run(&ws, &["main", "--filterset", "test(adds) | test(quiet)"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).contains("for changed features clippy and test app, lone ("), "{err}");
+    let nextest: Vec<_> = calls.lines().filter(|l| l.starts_with("nextest run ")).collect();
+    assert_eq!(nextest.len(), 2, "{calls}");
+    assert!(nextest[0].contains("-p path+file") && nextest[0].contains("base"), "{calls}");
+    assert!(nextest.iter().all(|l| l.ends_with("--no-tests=fail -E test(adds) | test(quiet)")), "{calls}");
+    assert!(nextest[1].contains("app") && nextest[1].contains("lone"), "{calls}");
+    assert!(!calls.lines().any(|l| l.starts_with("test ")), "{calls}");
+
+    // A dependent that turns on a feature of the changed crate: clippy sees it, and the tests are built the way nextest does,
+    // with `cargo test --no-run`, before nextest runs them.
+    ws.reset();
+    ws.write("base/Cargo.toml", &package("base", "[features]\nextra = []\n"));
+    ws.write("app/Cargo.toml", &package("app", "[dependencies]\nbase = { path = \"../base\", features = [\"extra\"] }\n"));
+    ws.lock();
+    ws.commit("feature");
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {}\n");
+    let (code, err, calls) = run(&ws, &["main", "--filterset", "test(adds)"]);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<_> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    assert!(lines[0].starts_with("test --no-fail-fast -p ") && lines[0].contains(" --no-run "), "{calls}");
+    assert!(!lines[0].contains("-E"), "{calls}");
+    assert!(lines[1].starts_with("nextest run --no-fail-fast -p ") && lines[1].ends_with("--no-tests=fail -E test(adds)"), "{calls}");
 }
 
 #[test]

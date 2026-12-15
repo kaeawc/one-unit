@@ -133,7 +133,10 @@ their tests run too. Then, stopping at the first step that fails:
 
 `--filterset <EXPR>` runs step 2 as `cargo nextest run --no-fail-fast -p <changed>... --no-tests=fail -E <EXPR>`,
 and so does the test run for changed features (see below); clippy doesn't change. The answer names the filterset. A
-filterset that matches no test of those crates, or no `cargo-nextest` installed, is 125. Nextest's own profile
+filterset that matches no test, one that nextest rejects (exit 94: a syntax error, but also a `binary()` or `package()` that
+doesn't exist at this commit, which the exit code doesn't tell apart), or no `cargo-nextest` installed, is 125; an empty one
+is 2. `--no-tests=fail` counts the whole run, not each crate: a changed crate without tests gives 125 only when no other
+crate in the run has a matching test, otherwise it passes. Nextest's own profile
 (`--profile`) is not passed: it uses its default one, with the default filter that your configuration gives it.
 Nextest doesn't run doctests, so with `--filterset` they are not run.
 

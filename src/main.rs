@@ -98,7 +98,7 @@ enum Cmd {
         #[arg(long)]
         all_features: bool,
         /// Run the tests with `cargo nextest run`, only those this nextest filterset matches: `-E <EXPR>`. A filterset that
-        /// matches no test of the crates is 125.
+        /// matches no test, or that nextest rejects, is 125.
         #[arg(long, value_name = "EXPR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         filterset: Option<String>,
     },
@@ -404,9 +404,17 @@ fn passed(verb: &str, status: ExitStatus, filterset: Option<&str>) -> anyhow::Re
             anyhow::ensure!(nextest.success(), "can't tell, cargo-nextest isn't installed");
             // nextest's exit code for "no tests to run".
             anyhow::ensure!(status.code() != Some(4), "can't tell, the filterset matches no test");
+            // Its exit code for a filterset it rejects: a syntax error, but also a `binary()` or `package()` that this commit
+            // doesn't have. The code can't tell them apart.
+            anyhow::ensure!(status.code() != Some(94), "can't tell, nextest rejects the filterset");
         }
     }
     Ok(status.success())
+}
+
+/// `text` as one word of a shell, so that the line it is in can be pasted back.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn names<'a>(crates: impl IntoIterator<Item = &'a Krate>) -> String {
@@ -486,7 +494,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     let merge_base = repo::merge_base(&top, base)?;
     let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
-    let filter = filterset.map_or_else(String::new, |expr| format!(" --filterset '{expr}'"));
+    let filter = filterset.map_or_else(String::new, |expr| format!(" --filterset {}", quoted(expr)));
     let what = format!("affected {base}{}{filter}", if all_features { " --all-features" } else { "" });
 
     let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
@@ -595,6 +603,13 @@ mod tests {
 
     fn args(cmd: &Command) -> Vec<String> {
         cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn a_filterset_is_quoted_for_a_shell() {
+        assert_eq!(quoted("test(a)"), "'test(a)'");
+        assert_eq!(quoted("test(it's)"), r"'test(it'\''s)'");
+        assert_eq!(quoted(""), "''");
     }
 
     #[test]
