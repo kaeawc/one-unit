@@ -1593,6 +1593,68 @@ fn affected_cant_tell_when_cargo_did_not_get_to_answer() {
 }
 
 #[test]
+fn affected_runs_the_tests_a_filterset_matches_under_nextest() {
+    let ws = Ws::new("filterset");
+    let lib = "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n\n#[test]\nfn breaks() {\n    panic!()\n}\n";
+    ws.write("base/src/lib.rs", lib);
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+
+    let (code, err) = ws.affected(&["main", "--filterset", "not test(breaks)"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        last(&err).starts_with("one-unit: passed: affected main --filterset 'not test(breaks)': clippy and test base; clippy app ("),
+        "{err}"
+    );
+    let (code, err) = ws.affected(&["main", "--filterset", "test(breaks)"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main --filterset 'test(breaks)': test base"), "{err}");
+    let (code, err) = ws.affected(&["main", "--filterset", "test(no_such_test)"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).ends_with("can't tell, the filterset matches no test"), "{err}");
+    // Neither an empty one, nor one that isn't a filterset, is a pass.
+    assert_eq!(ws.affected(&["main", "--filterset", ""]).0, Some(2));
+    assert_eq!(ws.affected(&["main", "--filterset", "test("]).0, Some(1));
+}
+
+#[test]
+fn affected_passes_the_filterset_after_the_crates_and_nothing_without_it() {
+    let ws = Ws::new("filterset-args");
+    let (fake, calls) = (ws.root.join("cargo"), ws.root.join("calls"));
+    fs::write(
+        &fake,
+        "#!/bin/sh
+case \"$1\" in test|nextest) echo \"$*\" >> \"$CALLS\";; esac
+[ \"$FAKE:$1\" = missing:nextest ] && { echo \"error: no such command: nextest\" >&2; exit 101; }
+exec \"$REAL_CARGO\" \"$@\"
+",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let run = |args: &[&str], mode: &str| {
+        fs::write(&calls, "").unwrap();
+        let env = [("CARGO", fake.to_str().unwrap()), ("REAL_CARGO", &real), ("CALLS", calls.to_str().unwrap()), ("FAKE", mode)];
+        let (code, err) = ws.affected_with(".", args, &env);
+        (code, err, fs::read_to_string(&calls).unwrap())
+    };
+    ws.write("lone/src/lib.rs", "#[test]\nfn works() {}\n");
+    let id = |calls: &str| calls.split_whitespace().find(|word| word.contains("lone")).map(str::to_owned).unwrap();
+
+    let (code, err, calls) = run(&["main"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(calls, format!("test --no-fail-fast -p {}\n", id(&calls)));
+
+    let (code, err, calls) = run(&["main", "--all-features", "--filterset", "test(works)"], "");
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(calls, format!("nextest run --no-fail-fast --all-features -p {} --no-tests=fail -E test(works)\n", id(&calls)));
+
+    let (code, err, _) = run(&["main", "--filterset", "test(works)"], "missing");
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).ends_with("can't tell, cargo-nextest isn't installed"), "{err}");
+}
+
+#[test]
 fn affected_tells_a_crate_from_another_of_its_name() {
     let ws = Ws::new("same-name");
     let manifest = |version: &str| format!("[package]\nname = \"base\"\nversion = \"{version}\"\nedition = \"2024\"\n");
