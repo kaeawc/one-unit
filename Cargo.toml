@@ -4,9 +4,9 @@ description = "Runs one test, or lints one crate, and says whether it passed."
 version = "0.3.2"
 edition = "2024"
 rust-version = "1.99"
-license = "MIT OR Apache-2.0"
+license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/one-unit"
-include = ["src/**", "README.md", "LICENSE-*"]
+include = ["src/**", "README.md", "LICENSE-FSL.md"]
 
 [dependencies]
 anyhow = "1"

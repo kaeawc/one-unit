@@ -5,7 +5,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-app
 yanked = "deny"
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# FSL-1.1-ALv2 is this crate's own license.
+allow = ["Apache-2.0", "FSL-1.1-ALv2", "MIT", "Unicode-3.0"]
 unused-allowed-license = "allow"
 
 [bans]
