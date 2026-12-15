@@ -97,6 +97,10 @@ enum Cmd {
         /// Turn on every feature of every crate, for the graph, clippy and the tests.
         #[arg(long)]
         all_features: bool,
+        /// Run the tests with `cargo nextest run`, only those this nextest filterset matches: `-E <EXPR>`. A filterset that
+        /// matches no test of the crates is 125.
+        #[arg(long, value_name = "EXPR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        filterset: Option<String>,
     },
 }
 
@@ -167,7 +171,7 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
             Ok((check(cmd, &package)?, format!("feature {package}/{feature}")))
         }
-        Cmd::Affected { base, ignore, all_features } => affected(&base, &ignore, all_features),
+        Cmd::Affected { base, ignore, all_features, filterset } => affected(&base, &ignore, all_features, filterset.as_deref()),
     }
 }
 
@@ -362,21 +366,31 @@ fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
     }
 }
 
-/// Clippy for these crates, or their tests.
-fn step<'a>(verb: &str, crates: impl IntoIterator<Item = &'a Krate>, all_features: bool) -> Command {
+/// Clippy for these crates, or their tests: under nextest, those that the filterset matches.
+fn step<'a>(verb: &str, crates: impl IntoIterator<Item = &'a Krate>, all_features: bool, filterset: Option<&str>) -> Command {
     let mut cmd = cargo();
-    cmd.args(if verb == "clippy" { ["clippy", "--all-targets"] } else { ["test", "--no-fail-fast"] });
+    let nextest = filterset.filter(|_| verb == "test");
+    cmd.args(match (verb, nextest) {
+        ("clippy", _) => &["clippy", "--all-targets"][..],
+        (_, None) => &["test", "--no-fail-fast"],
+        (_, Some(_)) => &["nextest", "run", "--no-fail-fast"],
+    });
     cmd.args(all_features.then_some("--all-features"));
     cmd.args(crates.into_iter().flat_map(|k| ["-p", &k.id]));
     if verb == "clippy" {
         // Not `--no-deps`: cargo would then reuse what it built of a crate without linting it.
         cmd.args(["--message-format", "json-render-diagnostics", "--", "-D", "warnings"]);
     }
+    if let Some(expr) = nextest {
+        // Its default lets a filterset that matches nothing pass.
+        cmd.args(["--no-tests=fail", "-E", expr]);
+    }
     cmd
 }
 
-/// Whether a step passed. Cargo that never got to compile is not a crate that failed.
-fn passed(verb: &str, status: ExitStatus) -> anyhow::Result<bool> {
+/// Whether a step passed. Cargo that never got to compile is not a crate that failed, nor is a nextest that is missing or
+/// that the filterset left nothing to run.
+fn passed(verb: &str, status: ExitStatus, filterset: Option<&str>) -> anyhow::Result<bool> {
     if !status.success() {
         // `cargo clippy` starts another cargo, and exits with 255 when that one is killed.
         let killed = status.code().is_none() || (verb == "clippy" && status.code() == Some(255));
@@ -384,6 +398,12 @@ fn passed(verb: &str, status: ExitStatus) -> anyhow::Result<bool> {
         if verb == "clippy" {
             let clippy = cargo().args(["clippy", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
             anyhow::ensure!(clippy.success(), "can't tell, clippy isn't installed");
+        }
+        if verb == "test" && filterset.is_some() {
+            let nextest = cargo().args(["nextest", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+            anyhow::ensure!(nextest.success(), "can't tell, cargo-nextest isn't installed");
+            // nextest's exit code for "no tests to run".
+            anyhow::ensure!(status.code() != Some(4), "can't tell, the filterset matches no test");
         }
     }
     Ok(status.success())
@@ -408,6 +428,7 @@ fn recheck(
     workspace: &Workspace,
     (before, whole): &(Features, Features),
     steps: &[(&str, Vec<Krate>); 2],
+    filterset: Option<&str>,
 ) -> anyhow::Result<Option<(Verdict, String)>> {
     let nodes = &workspace.nodes;
     let moved = &affected::refeatured(nodes, whole, before);
@@ -434,9 +455,9 @@ fn recheck(
         // Alone they would pass without the feature that the change turned on.
         crates.extend(affected::who_uses(nodes, &(&others(&crates)? & moved)));
         loop {
-            let mut cmd = step(verb, &crates, workspace.all_features);
+            let mut cmd = step(verb, &crates, workspace.all_features, filterset);
             let status = if *verb == "clippy" { compile(cmd)?.0 } else { cmd.status().context("start cargo")? };
-            if passed(verb, status)? {
+            if passed(verb, status, filterset)? {
                 break;
             }
             // One of them can use a feature that only some other crate asks for. That isn't the change's fault, so it has to fail
@@ -457,7 +478,7 @@ fn recheck(
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
-fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result<(Verdict, String)> {
+fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.
     let workspace = repo::workspace(&top, all_features)?;
@@ -465,7 +486,8 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     let merge_base = repo::merge_base(&top, base)?;
     let files = repo::changed_files(&top, &merge_base)?;
     anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
-    let what = format!("affected {base}{}", if all_features { " --all-features" } else { "" });
+    let filter = filterset.map_or_else(String::new, |expr| format!(" --filterset '{expr}'"));
+    let what = format!("affected {base}{}{filter}", if all_features { " --all-features" } else { "" });
 
     let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
     let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
@@ -485,7 +507,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     let mut linted = Vec::new();
     let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
     for (verb, crates) in steps.iter().filter(|(_, crates)| !crates.is_empty()) {
-        let mut cmd = step(verb, crates, all_features);
+        let mut cmd = step(verb, crates, all_features, filterset);
         let status = if *verb == "clippy" {
             let (status, artifacts) = compile(cmd)?;
             linted = artifacts;
@@ -495,8 +517,9 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
             status
         } else if !all_features && !plan.dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
             // Clippy ran with the dependents, and so with the features they ask for. The tests run without.
-            let mut no_run = cargo();
-            no_run.args(cmd.get_args()).args(["--no-run", "--message-format", "json-render-diagnostics"]);
+            // `cargo test`'s build even under nextest: it is the one nextest makes, and the one whose messages are read here.
+            let mut no_run = step(verb, crates, all_features, None);
+            no_run.args(["--no-run", "--message-format", "json-render-diagnostics"]);
             let (status, built) = compile(no_run)?;
             if status.success() {
                 // Named: a file that clippy read with other features than the tests have, and that no test read.
@@ -511,7 +534,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
         } else {
             cmd.status().context("start cargo")?
         };
-        if !passed(verb, status)? {
+        if !passed(verb, status, filterset)? {
             return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(crates))));
         }
     }
@@ -527,7 +550,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     let mut blind = None;
     if plan.changed.len() < plan.members && files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock")) {
         match features_around(&workspace, &top, &merge_base, &files) {
-            Ok(features) => match recheck(&workspace, &features, &steps)? {
+            Ok(features) => match recheck(&workspace, &features, &steps, filterset)? {
                 Some((Verdict::Passed, which)) => ran.push(format!("for changed features {which}")),
                 Some((verdict, which)) => return Ok((verdict, format!("{what}: {which}"))),
                 None => {}
@@ -564,4 +587,29 @@ fn affected(base: &str, ignore: &[String], all_features: bool) -> anyhow::Result
     }
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn the_filterset_goes_to_nextest_after_the_crates() {
+        let crates = [Krate { name: "a".into(), id: "path+file:///a#0.1.0".into() }, Krate { name: "b".into(), id: "b@0.1.0".into() }];
+        let ids = ["-p", "path+file:///a#0.1.0", "-p", "b@0.1.0"];
+        // Without one, what it ran before.
+        assert_eq!(args(&step("test", &crates, false, None)), [&["test", "--no-fail-fast"][..], &ids].concat());
+        assert_eq!(args(&step("test", &crates, true, None)), [&["test", "--no-fail-fast", "--all-features"][..], &ids].concat());
+        let expr = "not (binary(e2e) & test(/^release_/))";
+        assert_eq!(
+            args(&step("test", &crates, true, Some(expr))),
+            [&["nextest", "run", "--no-fail-fast", "--all-features"][..], &ids, &["--no-tests=fail", "-E", expr]].concat()
+        );
+        // Clippy has no tests to filter.
+        assert_eq!(args(&step("clippy", &crates, false, Some(expr))), args(&step("clippy", &crates, false, None)));
+    }
 }

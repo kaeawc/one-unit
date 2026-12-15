@@ -41,6 +41,7 @@ one-unit feature rb-db postgres                         # one feature, no defaul
 one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
 one-unit affected origin/main --all-features            # the same, with the code behind features
+one-unit affected origin/main --filterset 'not test(slow_)'  # the tests a nextest filterset matches
 ```
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
@@ -129,6 +130,12 @@ their tests run too. Then, stopping at the first step that fails:
 
 1. `cargo clippy --all-targets -p <changed>... -p <dependents>... -- -D warnings`
 2. `cargo test --no-fail-fast -p <changed>...`
+
+`--filterset <EXPR>` runs step 2 as `cargo nextest run --no-fail-fast -p <changed>... --no-tests=fail -E <EXPR>`,
+and so does the test run for changed features (see below); clippy doesn't change. The answer names the filterset. A
+filterset that matches no test of those crates, or no `cargo-nextest` installed, is 125. Nextest's own profile
+(`--profile`) is not passed: it uses its default one, with the default filter that your configuration gives it.
+Nextest doesn't run doctests, so with `--filterset` they are not run.
 
 `--all-features` turns on every feature of every crate, in the graph and in both steps. Without it, code behind a
 feature that is off is not compiled. A changed file that such a `mod` leaves out is named (see below), but a change
@@ -274,7 +281,8 @@ git bisect run one-unit test rb::e2e serves_http
   `rust-toolchain.toml` above the repository. It can't tell a commit that doesn't build from one without the test's
   target. It needs `git` on `PATH`.
 - `affected` uses this platform, and default features or all of them: it takes no other cargo arguments, because a
-  feature one crate has and a dependent lacks would read as a failure. With `--all-features`, code that is only
+  feature one crate has and a dependent lacks would read as a failure. `--filterset` is the one way to run fewer tests, and
+  a pass with it vouches only for the tests it matched; it takes no other nextest arguments, so no `--profile`. With `--all-features`, code that is only
   there while a feature is off isn't checked. A crate that uses a changed crate or package only for another
   platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
 - `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
