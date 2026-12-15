@@ -240,6 +240,11 @@ impl Ws {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .envs(env.iter().copied());
+        // Run under nextest, this process has its NEXTEST_PROFILE, run id and so on; the nextest `affected` starts in the
+        // workspace under test is its own run, with that workspace's profiles.
+        for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("NEXTEST")) {
+            cmd.env_remove(name);
+        }
         cmd
     }
 }

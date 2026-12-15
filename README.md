@@ -135,6 +135,7 @@ their tests run too. Then, stopping at the first step that fails:
 and so does the test run for changed features (see below); clippy doesn't change. The answer names the filterset. A
 filterset that matches no test of those crates, or no `cargo-nextest` installed, is 125. Nextest's own profile
 (`--profile`) is not passed: it uses its default one, with the default filter that your configuration gives it.
+Nextest doesn't run doctests, so with `--filterset` they are not run.
 
 `--all-features` turns on every feature of every crate, in the graph and in both steps. Without it, code behind a
 feature that is off is not compiled. A changed file that such a `mod` leaves out is named (see below), but a change
