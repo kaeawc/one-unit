@@ -2650,3 +2650,15 @@ fn apart() {{
     let (code, err, out) = ws.list(&["-", "--jobs", "1"], b"base apart\nlone apart\n");
     assert_eq!(code, Some(0), "{err}{out}");
 }
+
+#[test]
+fn license_is_one_choice_everywhere() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |f: &str| fs::read_to_string(root.join(f)).expect(f);
+    assert!(read("Cargo.toml").contains("license = \"FSL-1.1-ALv2\""));
+    assert!(read("README.md").contains("FSL-1.1-ALv2"));
+    assert!(read("LICENSE-FSL.md").contains("Copyright 2026 Jason Pearson"));
+    for old in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        assert!(!root.join(old).exists(), "{old} must not exist");
+    }
+}
