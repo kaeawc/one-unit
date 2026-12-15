@@ -113,26 +113,21 @@ jobs:
       # Nothing here compiles, so the runner's own Rust does: installing the pinned one takes 7 s.
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: tinkworks/ci-setup@96630f5243da7eb4bdb554306fd09ac221162113 # v0.3.5
         with:
-          persist-credentials: false
-          ref: ${{ inputs.ref }}
+          sha: ${{ inputs.ref }}
           fetch-depth: 0 # lock-rules compares with the parent; release-plan needs every tag when the version changed
+          skip: toolchain deps
+          tools: |
+            lock-rules
+            release-plan
+            repo-rules
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,typos@1.53.0,zizmor@1.33.1
       - run: |
           scripts/install-tool.sh actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          scripts/install-tool.sh lock-rules b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422 \
-            https://github.com/tinkworks/lock-rules/releases/download/v0.2.0/lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          scripts/install-tool.sh repo-rules 135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68 \
-            https://github.com/tinkworks/repo-rules/releases/download/v0.3.0/repo-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
-      - name: Install release-plan
-        if: github.event_name == 'pull_request'
-        run: |
-          scripts/install-tool.sh release-plan 9eaf91dbee7eab8a372df5dcb2712b0709ad530aa943b953a1c7032443326536 \
-            https://github.com/tinkworks/release-plan/releases/download/v0.2.1/release-plan-x86_64-unknown-linux-musl-v0.2.1.tar.gz
       - run: cargo deny --locked check
       # Says whether this raises the version, so that merging it publishes one, and fails on one that went down.
       - name: release-plan
