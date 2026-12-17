@@ -11,8 +11,10 @@ include = ["src/**", "README.md", "LICENSE-FSL.md"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 # `cargo metadata` prints JSON; `Value` is enough, so no serde derive.
 serde_json = { version = "1", default-features = false, features = ["std"] }
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 
 # `one-unit affected` on this repository: the fixture is a workspace of its own, and tests/cli.rs runs all of it.
 [workspace.metadata.one-unit]

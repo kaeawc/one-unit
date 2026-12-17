@@ -4,8 +4,10 @@ mod affected;
 mod depinfo;
 mod deps;
 mod list;
+mod proc;
 mod range;
 mod repo;
+mod run;
 mod unit;
 
 use std::collections::BTreeSet;
@@ -102,6 +104,15 @@ enum Cmd {
         #[arg(long, value_name = "EXPR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         filterset: Option<String>,
     },
+    /// Run named checks and report each one, in the order given, with its output and how long it took.
+    Run {
+        /// Run them at the same time; without it, one after another.
+        #[arg(long)]
+        parallel: bool,
+        /// `name=command`, each command a string for the shell, such as `lint=cargo clippy`.
+        #[arg(value_name = "NAME=COMMAND", required = true)]
+        checks: Vec<String>,
+    },
 }
 
 /// Where the tests are named: on the command line, with their unit, or on stdin.
@@ -122,14 +133,27 @@ impl FromStr for Source {
 fn main() -> ExitCode {
     let start = Instant::now();
     match run(Cli::parse().command) {
-        Ok((verdict, what)) => {
+        Ok(Answered::Verdict(verdict, what)) => {
             say(&format!("{verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64()));
             ExitCode::from(verdict.code())
         }
+        Ok(Answered::Code(code)) => ExitCode::from(code),
         Err(e) => {
             say(&format!("{e:#}"));
             ExitCode::from(Verdict::Unknown("").code())
         }
+    }
+}
+
+/// What a command came to: a verdict to print, or an exit code it has reported itself.
+enum Answered {
+    Verdict(Verdict, String),
+    Code(u8),
+}
+
+impl From<(Verdict, String)> for Answered {
+    fn from((verdict, what): (Verdict, String)) -> Self {
+        Self::Verdict(verdict, what)
     }
 }
 
@@ -138,7 +162,7 @@ pub(crate) fn say(line: &str) {
     drop(writeln!(std::io::stderr(), "one-unit: {line}"));
 }
 
-fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
+fn run(command: Cmd) -> anyhow::Result<Answered> {
     match command {
         Cmd::Test { unit, names, jobs, range, cargo } => {
             let extra = Extra::read(cargo).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
@@ -149,29 +173,35 @@ fn run(command: Cmd) -> anyhow::Result<(Verdict, String)> {
                 Source::Unit(_) if names.is_empty() => misuse(ErrorKind::MissingRequiredArgument, "name at least one test"),
                 Source::Unit(unit) => Tests::from([(unit, names)]),
             };
-            let Some(range) = range else { return list::run(&tests, &extra, jobs) };
+            let Some(range) = range else { return list::run(&tests, &extra, jobs).map(Answered::from) };
             let Some((unit, names)) = tests.first_key_value().filter(|(_, names)| names.len() == 1) else {
                 misuse(ErrorKind::ArgumentConflict, "--range takes one test");
             };
             refuse_paths(&extra.cargo);
-            walk(&list::title(unit, names), || test_command(unit, names, &extra), &range)
+            walk(&list::title(unit, names), || test_command(unit, names, &extra), &range).map(Answered::from)
         }
         Cmd::Clippy { package, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["clippy", "--all-targets", "-p", &package]).args(extra).args(["--", "-D", "warnings"]);
-            Ok((check(cmd, &package)?, format!("clippy {package}")))
+            Ok((check(cmd, &package)?, format!("clippy {package}")).into())
         }
         Cmd::Doc { package, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["doc", "--no-deps", "-p", &package]).args(extra).env("RUSTDOCFLAGS", "-D warnings");
-            Ok((check(cmd, &package)?, format!("doc {package}")))
+            Ok((check(cmd, &package)?, format!("doc {package}")).into())
         }
         Cmd::Feature { package, feature, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
-            Ok((check(cmd, &package)?, format!("feature {package}/{feature}")))
+            Ok((check(cmd, &package)?, format!("feature {package}/{feature}")).into())
         }
-        Cmd::Affected { base, ignore, all_features, filterset } => affected(&base, &ignore, all_features, filterset.as_deref()),
+        Cmd::Affected { base, ignore, all_features, filterset } => {
+            affected(&base, &ignore, all_features, filterset.as_deref()).map(Answered::from)
+        }
+        Cmd::Run { parallel, checks } => {
+            let checks = run::parse(&checks).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
+            Ok(Answered::Code(run::all(parallel, &checks)?))
+        }
     }
 }
 

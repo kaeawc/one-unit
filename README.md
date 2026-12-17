@@ -42,6 +42,7 @@ one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
 one-unit affected origin/main --all-features            # the same, with the code behind features
 one-unit affected origin/main --filterset 'not test(slow_)'  # the tests a nextest filterset matches
+one-unit run --parallel 'lint=cargo clippy --all-targets' 'test=cargo nextest run'  # named checks at once
 ```
 
 Tests are named the way nextest prints them, so you can paste from a CI log.
@@ -113,6 +114,25 @@ Your checkout is not touched. The commits are checked out in a git worktree of i
 removed at the end and, if a run was killed, by the next one; your git hooks don't run. It builds into
 `one-unit-range` in your target folder and keeps that for the next run. `cargo clean` removes it. Each commit starts from
 freshly written files, so the workspace's own crates are built again for each, and its dependencies only when they change.
+
+## Run
+
+`one-unit run` takes checks as `name=command`, each command a string for the shell, and reports each one in the order
+given: its output, whether it passed and how long it took. Every check runs to its end, whatever the others do, and the
+exit code is 1 if one failed.
+
+```console
+$ one-unit run --parallel 'lint=cargo clippy' 'test=cargo nextest run'
+== lint: ok (12 s)
+...
+== test: ok (9 s)
+...
+```
+
+`--parallel` runs them at the same time; without it they run one after another. At once, each check is its own process
+group, so `INT` or `TERM` stops everything each one started: the ones still running are named with their output so far,
+and the exit code is 130 for `INT` or 143 for `TERM`. Under GitHub Actions, a passing check's output is folded into a
+group, and a failing one gets an error annotation.
 
 ## Affected
 

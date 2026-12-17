@@ -2662,3 +2662,107 @@ fn license_is_one_choice_everywhere() {
         assert!(!root.join(old).exists(), "{old} must not exist");
     }
 }
+
+fn run_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("run").join(name);
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// one-unit, as a user runs it: the exit code, stdout and stderr.
+fn checked(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_one-unit"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GITHUB_ACTIONS")
+        .output()
+        .expect("run one-unit");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// Whether the process is there, without waiting on time.
+fn alive(pid: u32) -> bool {
+    Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+
+/// Waits for `done`, up to a few seconds that only a hang would use.
+fn until(done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "still not there after 10 s");
+        std::thread::park_timeout(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn run_reports_every_check_in_the_order_given() {
+    let dir = run_dir("order");
+    let (code, out, err) = checked(&dir, &["run", "--parallel", "slow=sh -c 'sleep 0.2; echo slow-out'", "fast=echo fast-out"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let at = |what: &str| out.find(what).unwrap_or_else(|| panic!("{what} missing: {out}"));
+    assert!(at("== slow: ok") < at("slow-out"), "{out}");
+    assert!(at("slow-out") < at("== fast: ok"), "the order given, not the order finished: {out}");
+    assert!(at("== fast: ok") < at("fast-out"), "{out}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn run_runs_every_check_and_names_the_failed() {
+    let dir = run_dir("failed");
+    let (code, out, err) = checked(&dir, &["run", "--parallel", "a=true", "b=sh -c 'echo boom; exit 3'", "c=echo after"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    for says in ["== a: ok", "== b: failed, exit 3", "boom", "== c: ok", "after"] {
+        assert!(out.contains(says), "{says} missing: {out}");
+    }
+    assert_eq!(err.trim(), "failed: b");
+}
+
+#[test]
+fn run_in_order_stops_at_nothing_and_reports_each() {
+    let dir = run_dir("serial");
+    let (code, out, _) = checked(&dir, &["run", "a=echo one", "b=false", "c=echo three"]);
+    assert_eq!(code, Some(1), "{out}");
+    let at = |what: &str| out.find(what).unwrap_or_else(|| panic!("{what} missing: {out}"));
+    assert!(at("== a: ok") < at("one"), "{out}");
+    assert!(at("one") < at("== b: failed"), "{out}");
+    assert!(at("== b: failed") < at("== c: ok"), "{out}");
+}
+
+#[test]
+fn run_refuses_a_check_without_a_name() {
+    let dir = run_dir("bad");
+    let (code, _, err) = checked(&dir, &["run", "--parallel", "nope"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("name=command"), "{err}");
+}
+
+#[test]
+fn run_stops_the_group_on_a_signal() {
+    for (signal, code) in [("INT", 130), ("TERM", 143)] {
+        let dir = run_dir(&format!("signal-{signal}"));
+        let pid_file = dir.join("grandchild");
+        let check = format!("a=sh -c 'sleep 30 & echo $! > {}; wait'", pid_file.display());
+        let child = Command::new(env!("CARGO_BIN_EXE_one-unit"))
+            .args(["run", "--parallel", &check])
+            .current_dir(&dir)
+            .env_remove("GITHUB_ACTIONS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start one-unit");
+        until(|| pid_file.exists());
+        let grandchild: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(alive(grandchild), "{signal}: the check never started");
+        assert!(
+            Command::new("kill").args(["-s", signal, &child.id().to_string()]).status().unwrap().success(),
+            "{signal}: can't signal one-unit"
+        );
+        let out = child.wait_with_output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{signal}: {stdout}{stderr}");
+        assert!(stdout.contains(&format!("== a: stopped by {signal}, still running")), "{signal}: {stdout}");
+        assert!(stderr.contains(&format!("stopped by {signal}")), "{signal}: {stderr}");
+        until(|| !alive(grandchild));
+    }
+}
