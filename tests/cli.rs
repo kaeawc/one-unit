@@ -2672,7 +2672,12 @@ fn run_dir(name: &str) -> PathBuf {
 
 /// one-unit, as a user runs it: the exit code, stdout and stderr.
 fn checked(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_one-unit")).args(args).current_dir(dir).output().expect("run one-unit");
+    let out = Command::new(env!("CARGO_BIN_EXE_one-unit"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GITHUB_ACTIONS")
+        .output()
+        .expect("run one-unit");
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -2741,6 +2746,7 @@ fn run_stops_the_group_on_a_signal() {
         let child = Command::new(env!("CARGO_BIN_EXE_one-unit"))
             .args(["run", "--parallel", &check])
             .current_dir(&dir)
+            .env_remove("GITHUB_ACTIONS")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
