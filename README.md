@@ -42,6 +42,9 @@ one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
 one-unit affected origin/main --all-features            # the same, with the code behind features
 one-unit affected origin/main --filterset 'not test(slow_)'  # the tests a nextest filterset matches
+one-unit check                                         # fmt, clippy, deny and the tests, before a push
+one-unit test --stress                                 # the tests on a host overloaded on purpose
+one-unit test --leak-check --prefix rb-test-            # fail if the tests leave files or processes
 one-unit run --parallel 'lint=cargo clippy --all-targets' 'test=cargo nextest run'  # named checks at once
 ```
 
@@ -133,6 +136,64 @@ $ one-unit run --parallel 'lint=cargo clippy' 'test=cargo nextest run'
 group, so `INT` or `TERM` stops everything each one started: the ones still running are named with their output so far,
 and the exit code is 130 for `INT` or 143 for `TERM`. Under GitHub Actions, a passing check's output is folded into a
 group, and a failing one gets an error annotation.
+
+## Prepush
+
+`one-unit prepush` runs the local gate: the steps a change needs, cheapest first, stopping at the first failure. The
+steps are the repository's, in the root `Cargo.toml`:
+
+```toml
+[workspace.metadata.one-unit.prepush]
+base = "origin/main"          # what a change is against, unless --base says otherwise
+verdict = "ci-verdict.toml"    # the path table that says which checks a change needs
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "fmt"
+run = "cargo fmt --all --check"
+checks = ["rust"]             # the ci-verdict checks that plan it; none: any change
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "affected"
+run = "one-unit affected {base}"
+checks = ["rust", "cargo"]
+quick = true                  # also in --quick
+soft = true                   # an exit code other than 0, 1 or 2: say why and go on
+skips = ["clippy", "test"]     # a pass means these need not run
+missing = "cargo deny --version"    # if it fails, the step is skipped
+why = "cargo-deny isn't installed"  # and this is said
+```
+
+The change is every file since the merge base with the base, plus uncommitted and untracked ones. `{base}` in a
+`run` is the base. `--plan` prints the steps and runs nothing; `--quick` keeps the quick ones; `--all` runs every one.
+Without a merge base, or when the path table can't be read, every step runs: never nothing. A step that names a check
+the table doesn't have never runs, except with `--all`.
+
+`one-unit plan` is `prepush --plan` in the normal mode. `one-unit hook install` points git at `.githooks/` and writes
+its `pre-push` to run `one-unit prepush` (`--binary` names another one; `--force` replaces a hook that differs). Skip
+it once with `git push --no-verify`.
+
+## Check
+
+`one-unit check` runs the gates to pass before a push, in one command: `cargo fmt --all --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo deny check` (skipped when cargo-deny isn't installed) and the
+tests (`cargo nextest run`, or `cargo test` without it). `--no-test` leaves out the tests.
+
+`--low-disk` is for a small machine: it builds without incremental output or debuginfo, with one job for each core
+and at most one for each 2 GB of memory, and it fails with the free space before a build rather than in the middle of
+a link.
+
+## Stress and leak-check
+
+`one-unit test --stress` runs the workspace's tests on a host overloaded on purpose, so load flakes show here and not
+by accident in CI. It builds first without the load, then for each run starts a burner (`stress-ng` when it is
+installed, busy and forking threads otherwise) and runs `cargo test` at `cores × STRESS_FACTOR` threads, then
+`cargo nextest` at `cores × NEXTEST_FACTOR`. `STRESS_FACTOR` (16), `NEXTEST_FACTOR` (4), `STRESS_RUNS` (1) and
+`STRESS_TIMEOUT` (`30m`) tune it. A pass that fails, or runs out of time (its whole process group is stopped), is 1.
+
+`one-unit test --leak-check` runs the workspace's tests and fails when they leave files in the temp directories or
+processes behind: on Linux the command runs in a session of its own, and what is still in it afterwards is listed and
+killed. `--prefix rb-test-` counts only entries named so (repeatable; without it every new entry counts). On macOS
+only the directories are checked, as before, because `ps` has no session id there. Cargo arguments go after `--`.
 
 ## Affected
 

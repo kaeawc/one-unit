@@ -100,7 +100,7 @@ impl Ws {
         drop(fs::remove_dir_all(&root));
         let ws = Self { dir: root.join("ws"), target: root.join("target"), sub, root, untouched: false };
         let manifest = |name: &str, deps: &str| {
-            format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")
+            format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\n{deps}")
         };
         ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nresolver = \"3\"\n");
         ws.write("base/Cargo.toml", &manifest("base", ""));
@@ -397,7 +397,7 @@ impl Ws {
     /// `app` now uses `vendor/mid`, a path crate outside the workspace, which uses `base`.
     fn with_vendor(&self) {
         let manifest = |name: &str, deps: &str| {
-            format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")
+            format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[dependencies]\n{deps}")
         };
         self.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\nexclude = [\"vendor/mid\"]\nresolver = \"3\"\n");
         self.write("vendor/mid/Cargo.toml", &manifest("mid", "base = { path = \"../../base\" }\n"));
@@ -2765,4 +2765,304 @@ fn run_stops_the_group_on_a_signal() {
         assert!(stderr.contains(&format!("stopped by {signal}")), "{signal}: {stderr}");
         until(|| !alive(grandchild));
     }
+}
+
+impl Ws {
+    /// Adds to a file, after what is there.
+    fn append(&self, path: &str, text: &str) {
+        let path = self.dir.join(self.sub).join(path);
+        let mut old = fs::read_to_string(&path).unwrap();
+        old.push_str(text);
+        fs::write(path, old).unwrap();
+    }
+}
+
+/// The gate's steps in `ws`, and the path table they plan from.
+fn gate(ws: &Ws, steps: &str) {
+    ws.append("Cargo.toml", &format!("\n[workspace.metadata.one-unit.prepush]\nbase = \"main\"\n{steps}"));
+    ws.write(
+        "ci-verdict.toml",
+        "[check.rust]\npaths = [\"**/*.rs\"]\n\n[check.docs]\npaths = [\"docs/**\"]\n\n[check.always]\nalways = true\n",
+    );
+}
+
+const STEPS: &str = r#"
+[[workspace.metadata.one-unit.prepush.step]]
+name = "rust"
+run = "echo rust {base}"
+checks = ["rust"]
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "docs"
+run = "echo docs"
+checks = ["docs"]
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "any"
+run = "echo any"
+quick = true
+"#;
+
+fn planned(ws: &Ws, args: &[&str]) -> (Option<i32>, Vec<String>, String) {
+    let out = ws.command(".", &[&["prepush", "--plan"], args].concat(), &[]).output().unwrap();
+    let steps = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    (out.status.code(), steps, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn prepush_plans_the_steps_a_change_needs() {
+    let ws = Ws::new("prepush-plan");
+    gate(&ws, STEPS);
+    ws.commit("the gate");
+
+    // A Rust change: the steps of its check, and the one that any change runs.
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n");
+    let (code, steps, err) = planned(&ws, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(steps, ["rust", "any"], "{err}");
+    // A documentation change: another step.
+    ws.reset();
+    ws.write("docs/a.md", "a\n");
+    let (_, steps, err) = planned(&ws, &[]);
+    assert_eq!(steps, ["docs", "any"], "{err}");
+    // A path the table doesn't cover runs every check, so every step.
+    ws.reset();
+    ws.write("README.md", "a\n");
+    let (_, steps, err) = planned(&ws, &[]);
+    assert_eq!(steps, ["rust", "docs", "any"], "{err}");
+    // Nothing changed: nothing to check.
+    ws.reset();
+    let (code, steps, err) = planned(&ws, &[]);
+    assert_eq!((code, steps.len()), (Some(0), 0), "{err}");
+    // --quick keeps its own, --all keeps every one.
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    44\n}\n");
+    let (_, steps, _) = planned(&ws, &["--quick"]);
+    assert_eq!(steps, ["any"]);
+    let (_, steps, _) = planned(&ws, &["--all"]);
+    assert_eq!(steps, ["rust", "docs", "any"]);
+    // No merge base: everything, never nothing.
+    let (_, steps, err) = planned(&ws, &["--base", "no-such-branch"]);
+    assert_eq!(steps, ["rust", "docs", "any"], "{err}");
+}
+
+#[test]
+fn prepush_without_a_path_table_runs_every_step() {
+    let ws = Ws::new("prepush-no-table");
+    gate(&ws, STEPS);
+    fs::remove_file(ws.dir.join(ws.sub).join("ci-verdict.toml")).unwrap();
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n");
+    let (_, steps, err) = planned(&ws, &[]);
+    assert_eq!(steps, ["rust", "docs", "any"], "{err}");
+}
+
+#[test]
+fn prepush_runs_the_steps_and_stops_at_the_first_failure() {
+    let ws = Ws::new("prepush-run");
+    let steps = r#"
+[[workspace.metadata.one-unit.prepush.step]]
+name = "ok"
+run = "echo one"
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "bad"
+run = "echo boom; exit 3"
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "after"
+run = "echo should-not-run"
+"#;
+    gate(&ws, steps);
+    ws.commit("the gate");
+    ws.write("docs/a.md", "a\n");
+    let (code, err) = ws.one_unit(".", &["prepush"], &[]);
+    assert_eq!(code, Some(1), "{err}");
+    for says in ["ok ... start", "ok ok", "bad ... start", "boom", "bad FAILED", "rerun: echo boom; exit 3"] {
+        assert!(err.contains(says), "{says} missing: {err}");
+    }
+    assert!(!err.contains("should-not-run"), "{err}");
+}
+
+#[test]
+fn prepush_skips_what_a_pass_covers_and_what_cant_run() {
+    let ws = Ws::new("prepush-skip");
+    let steps = r#"
+[[workspace.metadata.one-unit.prepush.step]]
+name = "fast"
+run = "echo fast"
+skips = ["slow"]
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "slow"
+run = "echo slow"
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "needs"
+run = "echo needs"
+missing = "false"
+why = "no tool here"
+"#;
+    gate(&ws, steps);
+    ws.commit("the gate");
+    ws.write("docs/a.md", "a\n");
+    let (code, err) = ws.one_unit(".", &["prepush"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("slow skipped (fast passed)"), "{err}");
+    assert!(err.contains("needs skipped (no tool here)"), "{err}");
+    assert!(!err.contains("slow\n") && !err.contains("needs\n"), "{err}");
+}
+
+#[test]
+fn prepush_goes_on_when_a_soft_step_cant_tell() {
+    let ws = Ws::new("prepush-soft");
+    let steps = r#"
+[[workspace.metadata.one-unit.prepush.step]]
+name = "maybe"
+run = "echo \"one-unit: can't tell, why\"; exit 125"
+soft = true
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "after"
+run = "echo after"
+"#;
+    gate(&ws, steps);
+    ws.commit("the gate");
+    ws.write("docs/a.md", "a\n");
+    let (code, err) = ws.one_unit(".", &["prepush"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("one-unit: can't tell, why"), "{err}");
+    assert!(err.contains("maybe can't tell (exit 125)"), "{err}");
+    assert!(err.contains("after ok"), "{err}");
+}
+
+#[test]
+fn prepush_needs_its_steps() {
+    let ws = Ws::new("prepush-none");
+    let (code, err) = ws.one_unit(".", &["prepush"], &[]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(err.contains("no prepush steps"), "{err}");
+}
+
+#[test]
+fn hook_install_points_git_at_the_hooks_it_writes() {
+    let ws = Ws::new("hook-install");
+    let hook = ws.dir.join(".githooks/pre-push");
+    let (code, err) = ws.one_unit(".", &["hook", "install"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(ws.git(&["config", "core.hooksPath"]).trim(), ".githooks");
+    let text = fs::read_to_string(&hook).unwrap();
+    assert!(text.contains("exec 'one-unit' prepush"), "{text}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fs::metadata(&hook).unwrap().permissions().mode() & 0o111 != 0, "not executable");
+    }
+    // The same again is fine; a different hook is not, without --force.
+    assert_eq!(ws.one_unit(".", &["hook", "install"], &[]).0, Some(0));
+    fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
+    let (code, err) = ws.one_unit(".", &["hook", "install"], &[]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(err.contains("--force"), "{err}");
+    let (code, err) = ws.one_unit(".", &["hook", "install", "--force", "--binary", "/opt/my tools/one-unit"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(fs::read_to_string(&hook).unwrap().contains("exec '/opt/my tools/one-unit' prepush"));
+}
+
+#[test]
+fn check_runs_the_gates_in_one_command() {
+    let ws = Ws::new("check");
+    ws.write("deny.toml", "[licenses]\nallow = [\"MIT\"]\n\n[bans]\nwildcards = \"allow\"\n");
+    // An empty file isn't rustfmt-clean.
+    ws.write("lone/src/lib.rs", "pub fn nothing() {}\n");
+    let (code, err) = ws.one_unit(".", &["check", "--no-test"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    // A warning fails clippy, and clippy is after fmt.
+    ws.write("lone/src/lib.rs", "pub fn bad() {\n    let unused = 1;\n}\n");
+    let (code, err) = ws.one_unit(".", &["check", "--no-test"], &[]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("FAILED: clippy"), "{err}");
+}
+
+#[test]
+fn check_tests_unless_told_not_to() {
+    let ws = Ws::new("check-test");
+    ws.write("deny.toml", "[licenses]\nallow = [\"MIT\"]\n\n[bans]\nwildcards = \"allow\"\n");
+    ws.write("lone/src/lib.rs", "pub fn nothing() {}\n");
+    let (code, err) = ws.one_unit(".", &["check"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    42\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 5);\n}\n");
+    let (code, err) = ws.one_unit(".", &["check", "--no-test"], &[]);
+    assert_eq!(code, Some(0), "the tests were left out: {err}");
+    let (code, err) = ws.one_unit(".", &["check"], &[]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("FAILED: test"), "{err}");
+}
+
+#[test]
+fn leak_check_passes_when_nothing_is_left() {
+    let ws = Ws::new("leak-clean");
+    let temp = ws.root.join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    let (code, err) = ws.one_unit(".", &["test", "--leak-check", "--prefix", "one-unit-leak-test-"], &[("TMPDIR", temp.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("nothing left behind"), "{err}");
+}
+
+#[test]
+fn leak_check_names_a_file_a_test_left() {
+    let ws = Ws::new("leak-file");
+    let temp = ws.root.join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    ws.append(
+        "base/src/lib.rs",
+        r#"
+#[test]
+fn leaves() {
+    let dir = std::env::var("TMPDIR").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("one-unit-leak-test-left"), "x").unwrap();
+}
+"#,
+    );
+    let (code, err) = ws.one_unit(".", &["test", "--leak-check", "--prefix", "one-unit-leak-test-"], &[("TMPDIR", temp.to_str().unwrap())]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("left behind"), "{err}");
+    assert!(err.contains("one-unit-leak-test-left"), "{err}");
+}
+
+#[test]
+fn leak_check_kills_a_process_a_test_left() {
+    if !Command::new("setsid").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+        // Without setsid there is no session to find them in: the script checked directories only on macOS too.
+        return;
+    }
+    let ws = Ws::new("leak-process");
+    let temp = ws.root.join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    ws.append(
+        "base/src/lib.rs",
+        r#"
+#[test]
+fn leaves_a_process() {
+    let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let dir = std::env::var("TMPDIR").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("one-unit-leak-test-pid"), child.id().to_string()).unwrap();
+}
+"#,
+    );
+    let (code, err) = ws.one_unit(".", &["test", "--leak-check", "--prefix", "one-unit-leak-test-"], &[("TMPDIR", temp.to_str().unwrap())]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("still running (killed)"), "{err}");
+    let pid: u32 = fs::read_to_string(temp.join("one-unit-leak-test-pid")).unwrap().trim().parse().unwrap();
+    until(|| !alive(pid));
+}
+
+#[test]
+fn stress_runs_the_tests_under_load() {
+    let ws = Ws::new("stress");
+    let env = [("STRESS_FACTOR", "1"), ("NEXTEST_FACTOR", "1"), ("STRESS_RUNS", "1"), ("STRESS_TIMEOUT", "120s")];
+    let (code, err) = ws.one_unit(".", &["test", "--stress"], &env);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("pass 1: cargo test"), "{err}");
+    // A failing suite is a failure under stress too.
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    42\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 5);\n}\n");
+    let (code, err) = ws.one_unit(".", &["test", "--stress"], &env);
+    assert_eq!(code, Some(1), "{err}");
 }

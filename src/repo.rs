@@ -93,6 +93,20 @@ pub(crate) fn target_dir() -> anyhow::Result<PathBuf> {
     Ok(meta["target_directory"].as_str().context("can't tell, cargo metadata lacks a field")?.into())
 }
 
+/// The workspace root and its `[workspace.metadata]`, as cargo reads them. Nothing is resolved, so no lockfile is written.
+pub(crate) fn workspace_metadata() -> anyhow::Result<(PathBuf, serde_json::Value)> {
+    let out = cargo()
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("start cargo")?;
+    anyhow::ensure!(out.status.success(), "can't tell, the workspace doesn't load");
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")?;
+    let root = meta["workspace_root"].as_str().context("can't tell, cargo metadata lacks a field")?;
+    Ok((PathBuf::from(root), meta["metadata"].clone()))
+}
+
 /// The worktree `--range` runs in: away from the user's checkout, and gone when this is dropped.
 pub(crate) struct Worktree {
     pub(crate) dir: PathBuf,
@@ -312,14 +326,19 @@ fn follow(dir: &Path, path: &Path) -> (Vec<PathBuf>, PathBuf) {
 }
 
 /// The paths in the list `key` of `one-unit` in a manifest's metadata, where no other key can be.
-fn list(metadata: &serde_json::Value, key: &str, manifest: &Path) -> anyhow::Result<Vec<String>> {
+fn list(metadata: &serde_json::Value, key: &str, known: &[&str], manifest: &Path) -> anyhow::Result<Vec<String>> {
     let (ours, manifest) = (&metadata["one-unit"], manifest.display());
     if ours.is_null() {
         return Ok(Vec::new());
     }
     let ours = ours.as_object().with_context(|| format!("can't tell, `one-unit` in {manifest} isn't a table"))?;
-    if let Some(other) = ours.keys().find(|k| *k != key) {
-        anyhow::bail!("can't tell, `{other}` below `one-unit` in {manifest} means nothing: the only key there is `{key}`");
+    if let Some(other) = ours.keys().find(|k| !known.contains(&k.as_str())) {
+        let only = if known.len() == 1 {
+            format!("the only key there is `{}`", known[0])
+        } else {
+            format!("there it is one of {}", known.join(", "))
+        };
+        anyhow::bail!("can't tell, `{other}` below `one-unit` in {manifest} means nothing: {only}");
     }
     let Some(paths) = ours.get(key) else { return Ok(Vec::new()) };
     let path = |p: &serde_json::Value| p.as_str().filter(|p| !p.is_empty()).map(str::to_owned);
@@ -592,11 +611,11 @@ pub(crate) fn workspace(top: &Path, all_features: bool) -> anyhow::Result<Worksp
 
     let root = PathBuf::from(text(&meta, "workspace_root")?);
     let root = root.canonicalize().with_context(|| format!("can't tell, no such directory: {}", root.display()))?;
-    let ours = |dir: &Path, metadata, key| match dir.strip_prefix(top) {
-        Ok(dir) => list(metadata, key, &dir.join("Cargo.toml")),
+    let ours = |dir: &Path, metadata, key, known: &[&str]| match dir.strip_prefix(top) {
+        Ok(dir) => list(metadata, key, known, &dir.join("Cargo.toml")),
         Err(_) => Ok(Vec::new()),
     };
-    let ignore = ours(&root, &meta["metadata"], "ignore")?;
+    let ignore = ours(&root, &meta["metadata"], "ignore", &["ignore", "prepush"])?;
     let mut reads = Vec::new();
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();
@@ -615,7 +634,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool) -> anyhow::Result<Worksp
         let member = members.contains(&id.as_str());
         let mut lists = Vec::new();
         if let Some(dir) = &dir {
-            let paths = ours(dir, &package["metadata"], "reads")?;
+            let paths = ours(dir, &package["metadata"], "reads", &["reads"])?;
             if !paths.is_empty() {
                 reads.push((nodes.len(), paths));
             }
