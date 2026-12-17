@@ -1,13 +1,17 @@
 //! Runs one test, or lints one crate, and says whether it passed.
 
 mod affected;
+mod check;
 mod depinfo;
 mod deps;
+mod leak;
 mod list;
+mod prepush;
 mod proc;
 mod range;
 mod repo;
 mod run;
+mod stress;
 mod unit;
 
 use std::collections::BTreeSet;
@@ -50,22 +54,46 @@ enum Cmd {
     /// Run one test or several, named as nextest prints them: `one-unit test app::e2e serves_http`.
     Test {
         /// `crate`, `crate::test_target` or `crate::bin/name`. Or `-`, to read the tests from stdin, one `unit name` a
-        /// line: `cargo nextest list -T oneline | one-unit test -`.
-        unit: Source,
+        /// line: `cargo nextest list -T oneline | one-unit test -`. Left out with `--stress` or `--leak-check`, which run
+        /// the whole workspace.
+        #[arg(required_unless_present_any = ["stress", "leak_check"], conflicts_with_all = ["stress", "leak_check"])]
+        unit: Option<Source>,
         /// The test's full path, such as `stats::tests::parses_durations`. Several run in one process.
+        #[arg(conflicts_with_all = ["stress", "leak_check"])]
         names: Vec<String>,
         /// How many units of a list to run at the same time [default: one for each core, and fewer on Linux when free
         /// memory is short].
-        #[arg(long, value_name = "N", conflicts_with = "range")]
+        #[arg(long, value_name = "N", conflicts_with_all = ["range", "stress", "leak_check"])]
         jobs: Option<NonZeroUsize>,
         /// Find the commit that broke it: run it at `good`, then at each first-parent commit up to `bad` (`HEAD` if left
         /// out), in a worktree of its own, until one fails.
-        #[arg(long, value_name = "GOOD..BAD")]
+        #[arg(long, value_name = "GOOD..BAD", conflicts_with_all = ["stress", "leak_check"])]
         range: Option<Range>,
+        /// Run the tests on a host overloaded on purpose, so load flakes show here: the whole workspace, twice, under a
+        /// burner. Takes cargo arguments after `--`; `STRESS_FACTOR`, `NEXTEST_FACTOR`, `STRESS_RUNS` and `STRESS_TIMEOUT`
+        /// tune it.
+        #[arg(long, conflicts_with = "leak_check")]
+        stress: bool,
+        /// Run the tests of the whole workspace and fail if they leave files in the temp directories or processes
+        /// behind. Takes cargo arguments after `--`; `--prefix` narrows what counts as left behind.
+        #[arg(long)]
+        leak_check: bool,
+        /// What a leftover in the temp directories is named [default: any new entry]. Repeatable.
+        #[arg(long, value_name = "PREFIX", requires = "leak_check")]
+        prefix: Vec<String>,
         /// More arguments for cargo, such as `--features postgres`. After another `--`, flags for the test harness, such
         /// as `--nocapture`.
         #[arg(last = true)]
         cargo: Vec<OsString>,
+    },
+    /// The gates to pass before a push: format, clippy, dependency policy and the tests.
+    Check {
+        /// Leave out the tests.
+        #[arg(long)]
+        no_test: bool,
+        /// Make room first: no incremental output or debuginfo, fewer jobs, and fail before a build fills the disk.
+        #[arg(long)]
+        low_disk: bool,
     },
     /// Lint every target of one crate; a warning fails.
     Clippy {
@@ -112,6 +140,45 @@ enum Cmd {
         /// `name=command`, each command a string for the shell, such as `lint=cargo clippy`.
         #[arg(value_name = "NAME=COMMAND", required = true)]
         checks: Vec<String>,
+    },
+    /// The local gate: the steps a change needs, fastest first, stopping at the first failure.
+    Prepush {
+        /// Only the quick steps, still change-aware.
+        #[arg(long, conflicts_with = "all")]
+        quick: bool,
+        /// Every step, whatever changed.
+        #[arg(long)]
+        all: bool,
+        /// Print the steps it would run, and run nothing.
+        #[arg(long)]
+        plan: bool,
+        /// What the change is against [default: the `base` in the config, else origin/main].
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+    },
+    /// The steps a change needs, one a line, and run nothing.
+    Plan {
+        /// What the change is against [default: the `base` in the config, else origin/main].
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+    },
+    /// Git hooks.
+    Hook {
+        #[command(subcommand)]
+        command: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Point git at .githooks/ and put the pre-push hook there.
+    Install {
+        /// Replace a hook that is there and different.
+        #[arg(long)]
+        force: bool,
+        /// What the hook runs, if not `one-unit` from PATH.
+        #[arg(long, value_name = "PATH")]
+        binary: Option<String>,
     },
 }
 
@@ -164,14 +231,23 @@ pub(crate) fn say(line: &str) {
 
 fn run(command: Cmd) -> anyhow::Result<Answered> {
     match command {
-        Cmd::Test { unit, names, jobs, range, cargo } => {
+        Cmd::Test { unit, names, jobs, range, cargo, stress, leak_check, prefix } => {
             let extra = Extra::read(cargo).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
+            if stress {
+                return stress::run(&extra.cargo).map(Answered::from);
+            }
+            if leak_check {
+                return leak::run(&extra, &prefix).map(Answered::from);
+            }
             let names: BTreeSet<String> = names.into_iter().collect();
             let tests = match unit {
-                Source::Stdin if names.is_empty() && range.is_none() => read_stdin()?,
-                Source::Stdin => misuse(ErrorKind::ArgumentConflict, "`-` reads the tests from stdin, so it takes no name and no --range"),
-                Source::Unit(_) if names.is_empty() => misuse(ErrorKind::MissingRequiredArgument, "name at least one test"),
-                Source::Unit(unit) => Tests::from([(unit, names)]),
+                Some(Source::Stdin) if names.is_empty() && range.is_none() => read_stdin()?,
+                Some(Source::Stdin) => {
+                    misuse(ErrorKind::ArgumentConflict, "`-` reads the tests from stdin, so it takes no name and no --range")
+                }
+                Some(Source::Unit(_)) if names.is_empty() => misuse(ErrorKind::MissingRequiredArgument, "name at least one test"),
+                Some(Source::Unit(unit)) => Tests::from([(unit, names)]),
+                None => misuse(ErrorKind::MissingRequiredArgument, "name a unit, or use --stress or --leak-check"),
             };
             let Some(range) = range else { return list::run(&tests, &extra, jobs).map(Answered::from) };
             let Some((unit, names)) = tests.first_key_value().filter(|(_, names)| names.len() == 1) else {
@@ -180,6 +256,7 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
             refuse_paths(&extra.cargo);
             walk(&list::title(unit, names), || test_command(unit, names, &extra), &range).map(Answered::from)
         }
+        Cmd::Check { no_test, low_disk } => check::run(!no_test, low_disk).map(Answered::from),
         Cmd::Clippy { package, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["clippy", "--all-targets", "-p", &package]).args(extra).args(["--", "-D", "warnings"]);
@@ -202,7 +279,26 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
             let checks = run::parse(&checks).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
             Ok(Answered::Code(run::all(parallel, &checks)?))
         }
+        Cmd::Prepush { quick, all, plan, base } => {
+            let mode = if all {
+                prepush::Mode::All
+            } else if quick {
+                prepush::Mode::Quick
+            } else {
+                prepush::Mode::Normal
+            };
+            gate()?.gate(mode, base.as_deref(), plan).map(Answered::from)
+        }
+        Cmd::Plan { base } => gate()?.gate(prepush::Mode::Normal, base.as_deref(), true).map(Answered::from),
+        Cmd::Hook { command: HookCmd::Install { force, binary } } => prepush::hook_install(force, binary.as_deref()).map(Answered::from),
     }
+}
+
+/// The gate's steps and settings, from this workspace's manifest.
+fn gate() -> anyhow::Result<prepush::Prepush> {
+    let (root, metadata) = repo::workspace_metadata()?;
+    prepush::Prepush::read(&metadata, &root)?
+        .context("can't tell, no prepush steps: [workspace.metadata.one-unit.prepush] in Cargo.toml, with a `step` list (see the README)")
 }
 
 /// The cargo that started us (`cargo run`), else the one on `PATH`.
@@ -443,7 +539,7 @@ fn passed(verb: &str, status: ExitStatus, filterset: Option<&str>) -> anyhow::Re
 }
 
 /// `text` as one word of a shell, so that the line it is in can be pasted back.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
