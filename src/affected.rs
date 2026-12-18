@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::deps::{self, Features, Locked};
+use one_unit::deps::{self, Features, Locked};
 
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
