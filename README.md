@@ -324,6 +324,9 @@ their dependents, or `Reach::Everything` with the reason, which is 125. It knows
 never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to the root
 `Cargo.toml`, or to a file in no crate, is every crate.
 
+Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
+the binary's.
+
 ## Exit codes
 
 | Code | Meaning |
