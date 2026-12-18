@@ -11,16 +11,16 @@ type Lines<'a> = Vec<&'a str>;
 
 /// A package as `Cargo.lock` names it.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Locked {
-    pub(crate) name: String,
-    pub(crate) version: String,
+pub struct Locked {
+    pub name: String,
+    pub version: String,
     /// A package by path has none.
-    pub(crate) source: Option<String>,
+    pub source: Option<String>,
 }
 
 /// The packages that are new or different in the new lockfile. One that is only gone is not listed: whatever used it
 /// is different too.
-pub(crate) fn changed_packages(old: &str, new: &str) -> Option<Vec<Locked>> {
+pub fn changed_packages(old: &str, new: &str) -> Option<Vec<Locked>> {
     let ((old_rest, old), (new_rest, new)) = (packages(old)?, packages(new)?);
     let known = new_rest.contains(&"version = 3") || new_rest.contains(&"version = 4");
     if !known || old_rest != new_rest {
@@ -74,21 +74,45 @@ fn locked(block: &[&str]) -> Option<Locked> {
     (!in_list).then_some(package)
 }
 
+/// A package of `Cargo.lock` and what it uses, each as the lockfile names it: `name`, `name version` or
+/// `name version (source)`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Uses {
+    pub package: Locked,
+    pub dependencies: Vec<String>,
+}
+
+/// Every package of `Cargo.lock` with what it uses, in the order of the file. `None` when it isn't a lockfile of
+/// version 3 or 4 that these scanners read.
+pub fn graph(text: &str) -> Option<Vec<Uses>> {
+    let (rest, packages) = packages(text)?;
+    if !rest.contains(&"version = 3") && !rest.contains(&"version = 4") {
+        return None;
+    }
+    let mut all = Vec::new();
+    for (block, package) in packages {
+        let list = block.iter().skip_while(|line| **line != "dependencies = [").skip(1).take_while(|line| **line != "]");
+        let dependencies = list.map(|line| string(line.trim_start().strip_suffix(',')?)).collect::<Option<_>>()?;
+        all.push(Uses { package, dependencies });
+    }
+    Some(all)
+}
+
 fn string(value: &str) -> Option<String> {
     let inner = value.strip_prefix('"')?.strip_suffix('"')?;
     (!inner.contains(['"', '\\'])).then(|| inner.to_owned())
 }
 
 /// What `features` reads: `cargo tree --charset utf8 --format` with this.
-pub(crate) const TREE: &str = "{p}\t{f}";
+pub const TREE: &str = "{p}\t{f}";
 
 /// The features of each package that cargo builds. One that is built for the host as well, for a build script or a macro, is
 /// there twice, as its features can be others. A package by path goes by its name and directory, because a change can give it
 /// another version, and the others by name, version and source.
-pub(crate) type Features = BTreeMap<String, String>;
+pub type Features = BTreeMap<String, String>;
 
 /// From `cargo tree`, with `prefix` taken off every directory.
-pub(crate) fn features(tree: &str, prefix: &str) -> Features {
+pub fn features(tree: &str, prefix: &str) -> Features {
     let mut all = Features::new();
     // Of the packages that a line is below: whether it is built for the host, and whether what it uses is.
     let mut above = Vec::<(bool, bool)>::new();
@@ -123,7 +147,7 @@ pub(crate) fn features(tree: &str, prefix: &str) -> Features {
 }
 
 /// Whether a key of `Features` is this package.
-pub(crate) fn is_key(key: &str, name: &str, version: &str, by_path: bool) -> bool {
+pub fn is_key(key: &str, name: &str, version: &str, by_path: bool) -> bool {
     let Some(rest) = key.strip_prefix(name) else { return false };
     if by_path {
         return rest.starts_with(" (");
@@ -133,7 +157,7 @@ pub(crate) fn is_key(key: &str, name: &str, version: &str, by_path: bool) -> boo
 
 /// The keys of `[workspace.dependencies]` whose entries are new, different or gone, if that is all that changed in the
 /// root manifest.
-pub(crate) fn changed_workspace_deps(old: &str, new: &str) -> Option<BTreeSet<String>> {
+pub fn changed_workspace_deps(old: &str, new: &str) -> Option<BTreeSet<String>> {
     let ((old_rest, old), (new_rest, new)) = (workspace_deps(old)?, workspace_deps(new)?);
     if old_rest != new_rest {
         return None;
@@ -142,7 +166,7 @@ pub(crate) fn changed_workspace_deps(old: &str, new: &str) -> Option<BTreeSet<St
 }
 
 /// Whether the table `[<of>.metadata.one-unit]` is there in both and the same. Written in another form, it counts as different.
-pub(crate) fn same_lists(old: &str, new: &str, of: &str) -> bool {
+pub fn same_lists(old: &str, new: &str, of: &str) -> bool {
     let header = format!("[{of}.metadata.one-unit]");
     let table = |text| -> Option<Lines<'_>> {
         let mut lines = plain_lines(text)?.skip_while(|line| line.trim() != header);

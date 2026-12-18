@@ -3,7 +3,6 @@
 mod affected;
 mod check;
 mod depinfo;
-mod deps;
 mod leak;
 mod list;
 mod prepush;
@@ -30,7 +29,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use affected::Krate;
 use depinfo::Artifact;
-use deps::Features;
+use one_unit::deps::Features;
 use range::Range;
 use repo::Workspace;
 use unit::{Extra, Tally, Tests, Unit, Verdict};

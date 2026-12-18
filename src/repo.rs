@@ -12,9 +12,9 @@ use anyhow::Context;
 
 use crate::affected::{Dep, Krate, Lists, Narrowed, Node, Read};
 use crate::depinfo::{self, Artifact};
-use crate::deps::Features;
 use crate::range::{Commit, Range};
-use crate::{cargo, deps, say};
+use crate::{cargo, say};
+use one_unit::deps::{self, Features};
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
