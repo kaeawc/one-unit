@@ -321,8 +321,8 @@ A program that has a change's files only as text, with no checkout, no git and n
 through GitHub's API, can ask `one_unit::reach::reach(lock, old_lock, packages, changed)`: the root `Cargo.lock` after
 and before the change, each package by path with its directory, and the changed paths. It answers the changed crates and
 their dependents, or `Reach::Everything` with the reason, which is 125. It knows less than `affected`, so it answers wider,
-never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to the root
-`Cargo.toml`, or to a file in no crate, is every crate.
+never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to a `Cargo.toml`
+(a package's can turn on features of a dependency the others share), or to a file in no crate, is every crate.
 
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.

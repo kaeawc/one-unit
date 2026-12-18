@@ -7,6 +7,9 @@
 //! - `Cargo.lock` doesn't say which edges are dev-dependencies, so every edge is followed: a crate that uses a changed
 //!   crate only in its tests is a dependent, and so are its users.
 //! - It doesn't read the root `Cargo.toml`: a change to it reaches every crate.
+//! - Nor a package's own `Cargo.toml`, which can turn on a feature of a dependency that others share: cargo builds that
+//!   dependency once for the workspace, with the features of all its users, so the others change too. A change to one
+//!   reaches every crate. (`affected` compares the features cargo resolves before and after, which needs cargo.)
 //! - A changed path that no package by path holds, or a file that configures cargo, rustup or clippy for more than one
 //!   crate, reaches every crate. A caller that knows a path can't affect a crate (documentation) leaves it out.
 //!
@@ -63,6 +66,9 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
     for &path in changed {
         if path == "Cargo.toml" {
             return everything("the root Cargo.toml changed".into());
+        }
+        if path.strip_suffix("Cargo.toml").is_some_and(|dir| dirs.values().any(|d| *d == dir.trim_end_matches('/'))) {
+            return everything(format!("{path} changed, and features unify across the workspace"));
         }
         if path == "Cargo.lock" {
             let narrowed = old_lock.and_then(|old| deps::changed_packages(old, lock));
@@ -223,7 +229,7 @@ dependencies = [
     fn a_change_reaches_its_crate_and_every_user_of_it() {
         assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/core/src/lib.rs"]), crates(&["core"], &["app", "db", "web"]));
         assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/web/src/lib.rs"]), crates(&["web"], &["app"]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["apps/app/Cargo.toml", "tools/tool/x"]), crates(&["app", "tool"], &[]));
+        assert_eq!(reach(LOCK, None, &PACKAGES, &["apps/app/src/main.rs", "tools/tool/x"]), crates(&["app", "tool"], &[]));
         assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/core/a", "crates/web/b"]), crates(&["core", "web"], &["app", "db"]));
         assert_eq!(reach(LOCK, None, &PACKAGES, &[]), crates(&[], &[]));
     }
@@ -241,7 +247,16 @@ dependencies = [
 
     #[test]
     fn what_cant_be_told_is_every_crate() {
-        for path in ["Cargo.toml", "Cargo.lock", "README.md", ".cargo/config.toml", "rust-toolchain.toml", "crates/clippy.toml"] {
+        // A package's manifest can turn on features of a dependency `app` shares: that changes how `app` builds.
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "README.md",
+            ".cargo/config.toml",
+            "rust-toolchain.toml",
+            "crates/clippy.toml",
+            "tools/tool/Cargo.toml",
+        ] {
             assert!(everything(&reach(LOCK, None, &PACKAGES, &[path])), "{path}");
         }
         assert!(everything(&reach("not a lockfile", None, &PACKAGES, &["crates/core/a"])));
