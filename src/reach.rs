@@ -152,7 +152,7 @@ fn users_of(graph: &[deps::Uses], used: &BTreeSet<usize>) -> BTreeSet<usize> {
 
 /// The packages a dependency entry can name. Cargo writes the version and source only when the name alone is ambiguous;
 /// an entry it can't tell apart names every package that fits, which only widens the answer.
-fn resolve<'a>(graph: &'a [deps::Uses], entry: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn resolve<'a>(graph: &'a [deps::Uses], entry: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut parts = entry.splitn(3, ' ');
     let (name, version) = (parts.next().unwrap_or_default(), parts.next());
     (0..graph.len()).filter(move |&i| graph[i].package.name == name && version.is_none_or(|v| graph[i].package.version == v))

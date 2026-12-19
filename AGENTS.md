@@ -9,6 +9,11 @@ Runs one test, or lints one crate, and says whether it passed.
 - `src/affected.rs`: which crates a change touches, and their dependents. No I/O.
 - `src/deps.rs`: which packages a change to `Cargo.lock` or the root `Cargo.toml` is about, and the features in what
   `cargo tree` prints. No I/O.
+- `src/cfg.rs`: `cfg` predicates and their value on a target (`Target`, macOS on Apple silicon, Linux on x86-64).
+  No I/O.
+- `src/platforms.rs`: which crates of a workspace can behave differently on one target than on another, from their
+  manifests and a token scan of their sources (`Source`, kept by the caller). No I/O.
+- `src/reach.rs`: which crates a change reaches, from `Cargo.lock` and where each package by path is. No I/O.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.
 - `src/range.rs`: what `--range` was given, and the answer from each commit's verdict. No I/O.
 - `src/repo.rs`: the git and cargo facts `affected` needs (changed files, the resolved graph, which source files
