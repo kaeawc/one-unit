@@ -324,6 +324,14 @@ their dependents, or `Reach::Everything` with the reason, which is 125. It knows
 never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to a `Cargo.toml`
 (a package's can turn on features of a dependency the others share), or to a file in no crate, is every crate.
 
+`one_unit::platforms::platforms(lock, crates, paths, source, on, against)` answers which crates can behave differently
+on one target than on another (`one_unit::cfg::AARCH64_MACOS` against `X86_64_LINUX`), with a reason each: a cfg in
+their own code that can differ, a target-specific dependency, a build script that reads the target, Objective-C,
+Swift or C that tests a platform macro, or a crate that uses one of those. It is a token scan, not a compiler, so it
+answers wider, never narrower: a file it can't place in the module tree counts. `source` gives
+`one_unit::platforms::Source::read(path, text)` of a file, which depends on the text alone: keep it by blob id and only
+changed files are read again.
+
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.
 
